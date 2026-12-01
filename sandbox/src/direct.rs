@@ -1,33 +1,27 @@
-//! Linux worker ownership through Minijail; launch before threads or keys exist.
-
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!("the worker seccomp policy is reviewed for x86_64 Linux only");
+//! Direct, fail-stop worker ownership through Minijail; launch before threads or keys exist.
+//!
+//! A [`DirectWorker`] is forked directly by the enclave, without a launcher child process or
+//! supervisor thread. Any fatal worker error ends the enclave through `on_fatal`.
 
 use std::{
     fs::File,
     io::{self, PipeReader},
-    os::{fd::AsRawFd, unix::net::UnixStream},
-    sync::Arc,
+    os::unix::net::UnixStream,
+    sync::{Arc, Mutex, TryLockError},
 };
 
-use crate::{ConnectionConfig, ConnectionError, connection::Connection};
+use crate::{
+    ConnectionConfig, ConnectionError,
+    connection::Connection,
+    jail::{JailError, Launched, SandboxConfig, WorkerOutput, launch},
+};
 
-#[path = "jail.rs"]
-mod jail;
-pub use jail::{SandboxConfig, WORKER_UID, WorkerOutput};
-
-// Upstream's Cargo fallback builds static Minijail but does not declare its libcap dependency.
-#[link(name = "cap")]
-unsafe extern "C" {}
-
-/// File descriptor carrying framed worker IPC inside the jailed child.
-const IPC_FD: i32 = 3;
-/// Temporary descriptor holding the verified executable until `execveat`.
-const BINARY_FD: i32 = 4;
+/// Reserved exclusively for a direct worker inside the enclave, never the broker.
+pub const DIRECT_WORKER_UID: u32 = 65532;
 
 /// Launch failures; failures after launch go through the enclave's exit handler.
 #[derive(Debug, thiserror::Error)]
-pub enum WorkerError {
+pub enum DirectWorkerError {
     /// Invalid trusted root or resource configuration, rejected before forking.
     #[error("invalid worker sandbox: {0}")]
     InvalidSandbox(&'static str),
@@ -45,8 +39,20 @@ pub enum WorkerError {
     Connection(#[from] ConnectionError),
 }
 
-/// Owns one worker for the enclave's lifetime. Fatal failures terminate the enclave.
-pub struct Worker {
+impl From<JailError> for DirectWorkerError {
+    fn from(error: JailError) -> Self {
+        match error {
+            JailError::InvalidSandbox(reason) => Self::InvalidSandbox(reason),
+            JailError::UnsupportedKernel(error) => Self::UnsupportedKernel(error),
+            JailError::Io(error) => Self::Io(error),
+            JailError::Jail(error) => Self::Jail(error),
+        }
+    }
+}
+
+/// Owns one directly forked worker for the enclave's lifetime. Fatal failures terminate the
+/// enclave.
+pub struct DirectWorker {
     /// Closes permanently after the first fatal failure.
     connection: Connection,
     /// Never reaped here, so it cannot be reused before the enclave exits.
@@ -58,32 +64,33 @@ pub struct Worker {
     stderr: Option<PipeReader>,
 }
 
-impl Worker {
+impl DirectWorker {
     /// Launches an open executable with FD 3 inside the embedded sandbox and returns it with
     /// its undecoded readiness frame. Call from a single-threaded bootstrap before generating
     /// keys. `on_fatal` must exit the enclave process immediately, not panic or stop a task.
     ///
     /// # Errors
     /// Returns an error if the sandbox, configuration or launch is invalid, or the worker
-    /// never becomes ready. [`WorkerOutput::Capture`] requires [`Worker::start`], so captured
-    /// output can be drained while the worker initializes.
+    /// never becomes ready. [`WorkerOutput::Capture`] requires [`DirectWorker::start`], so
+    /// captured output can be drained while the worker initializes.
     pub fn spawn(
         binary: &File,
         sandbox: SandboxConfig<'_>,
         config: ConnectionConfig,
         on_fatal: fn(ConnectionError) -> !,
-    ) -> Result<(Self, Vec<u8>), WorkerError> {
+    ) -> Result<(Self, Vec<u8>), DirectWorkerError> {
         if sandbox.output == WorkerOutput::Capture {
-            return Err(WorkerError::InvalidSandbox(
-                "captured output requires Worker::start",
+            return Err(DirectWorkerError::InvalidSandbox(
+                "captured output requires DirectWorker::start",
             ));
         }
         Self::start(binary, sandbox, config, on_fatal)?.ready()
     }
 
-    /// Launches like [`Worker::spawn`] but returns before the readiness wait. The caller may
-    /// start threads now, for example to drain captured output, then call
-    /// [`StartingWorker::ready`]. Call from a single-threaded bootstrap before generating keys.
+    /// Launches like [`DirectWorker::spawn`] but returns before the readiness wait. The caller
+    /// may start threads now, for example to drain captured output, then call
+    /// [`StartingDirectWorker::ready`]. Call from a single-threaded bootstrap before generating
+    /// keys.
     ///
     /// # Errors
     /// Returns an error if the sandbox, configuration or launch is invalid.
@@ -92,63 +99,16 @@ impl Worker {
         sandbox: SandboxConfig<'_>,
         config: ConnectionConfig,
         on_fatal: fn(ConnectionError) -> !,
-    ) -> Result<StartingWorker, WorkerError> {
+    ) -> Result<StartingDirectWorker, DirectWorkerError> {
         config.validate()?;
-        let (rpc, child) = UnixStream::pair()?;
-        let jail = sandbox.create_jail()?;
-        // Minijail points stdio missing from this list at /dev/null.
-        let mut fds = vec![(child.as_raw_fd(), IPC_FD), (binary.as_raw_fd(), BINARY_FD)];
-        let pipes = match &sandbox.output {
-            WorkerOutput::Discard => None,
-            WorkerOutput::Inherit => {
-                fds.extend([(1, 1), (2, 2)]);
-                None
-            }
-            WorkerOutput::Capture => {
-                let pipes = [io::pipe()?, io::pipe()?];
-                fds.extend([(pipes[0].1.as_raw_fd(), 1), (pipes[1].1.as_raw_fd(), 2)]);
-                Some(pipes)
-            }
-        };
+        let Launched {
+            pid,
+            rpc,
+            stdout,
+            stderr,
+        } = launch(binary, &sandbox, DIRECT_WORKER_UID)?;
 
-        let argv = [c"worker".as_ptr(), c"--bundled".as_ptr(), std::ptr::null()];
-        let envp = [std::ptr::null::<libc::c_char>()];
-        // SAFETY: Minijail checks that the caller is single-threaded and remaps/closes FDs.
-        // In the child, only libc calls run; failed exec exits without dropping Rust owners.
-        // run_fd_remap uses LD_PRELOAD, which would let a supplied loader run before seccomp.
-        let pid = unsafe { jail.fork_remap(&fds)? };
-        if pid == 0 {
-            // SAFETY: BINARY_FD is the executable. Close it on exec; only IPC and stdio survive.
-            unsafe {
-                if libc::fcntl(BINARY_FD, libc::F_SETFD, libc::FD_CLOEXEC) == 0 {
-                    libc::syscall(
-                        libc::SYS_execveat,
-                        BINARY_FD,
-                        c"".as_ptr(),
-                        argv.as_ptr(),
-                        envp.as_ptr(),
-                        libc::AT_EMPTY_PATH,
-                    );
-                }
-                libc::_exit(127);
-            }
-        }
-
-        // Minijail::drop only frees the parent's configuration; it neither signals nor waits
-        // for the child, so this owner can move to a blocking worker thread.
-        drop(jail);
-        // Close the parent's duplicate so an initialization failure is observed as EOF.
-        drop(child);
-        let (stdout, stderr) = match pipes {
-            None => (None, None),
-            Some([(stdout, stdout_writer), (stderr, stderr_writer)]) => {
-                // Readers reach EOF at worker exit only once the parent holds no write end.
-                drop((stdout_writer, stderr_writer));
-                (Some(stdout), Some(stderr))
-            }
-        };
-
-        Ok(StartingWorker {
+        Ok(StartingDirectWorker {
             worker: KillOnDrop(pid),
             rpc,
             config,
@@ -230,8 +190,15 @@ impl Worker {
     }
 }
 
-/// A forked worker that has not sent its readiness frame. Dropping it kills the worker.
-pub struct StartingWorker {
+impl Drop for DirectWorker {
+    /// Requests termination on normal shutdown or unwinding, without reaping.
+    fn drop(&mut self) {
+        kill(self.pid);
+    }
+}
+
+/// A forked direct worker that has not sent its readiness frame. Dropping it kills the worker.
+pub struct StartingDirectWorker {
     worker: KillOnDrop,
     rpc: UnixStream,
     config: ConnectionConfig,
@@ -240,7 +207,7 @@ pub struct StartingWorker {
     stderr: Option<PipeReader>,
 }
 
-impl StartingWorker {
+impl StartingDirectWorker {
     /// The worker's stdout in [`WorkerOutput::Capture`] mode, once, like `Child::stdout.take()`.
     /// Keep reading it: a full pipe blocks the worker, and a dropped reader fails its writes.
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
@@ -256,7 +223,7 @@ impl StartingWorker {
     ///
     /// # Errors
     /// Returns an error if the worker never becomes ready; the worker is then killed.
-    pub fn ready(self) -> Result<(Worker, Vec<u8>), WorkerError> {
+    pub fn ready(self) -> Result<(DirectWorker, Vec<u8>), DirectWorkerError> {
         let Self {
             worker,
             rpc,
@@ -268,9 +235,9 @@ impl StartingWorker {
         // On failure `worker` drops here and kills the worker.
         let (connection, ready) = Connection::open(rpc, config)?;
         Ok((
-            Worker {
+            DirectWorker {
                 connection,
-                // The worker is ready: stop the guard from killing it; `Worker` owns it now.
+                // The worker is ready: stop the guard from killing it; `DirectWorker` owns it now.
                 pid: worker.disarm(),
                 on_fatal,
                 stdout,
@@ -281,7 +248,8 @@ impl StartingWorker {
     }
 }
 
-/// Kills an unready worker; a separate guard so `StartingWorker` has no `Drop` and `ready` can move its fields.
+/// Kills an unready worker; a separate guard so `StartingDirectWorker` has no `Drop` and `ready`
+/// can move its fields.
 struct KillOnDrop(libc::pid_t);
 
 impl KillOnDrop {
@@ -301,11 +269,11 @@ impl Drop for KillOnDrop {
 
 /// Checks liveness unless a request holds the lock; that request's exchange reports a dead
 /// worker itself. A lock poisoned by a panicked request is still checked.
-pub fn check_alive_if_idle(worker: &std::sync::Mutex<Worker>) {
+pub fn check_alive_if_idle(worker: &Mutex<DirectWorker>) {
     match worker.try_lock() {
         Ok(worker) => worker.check_alive(),
-        Err(std::sync::TryLockError::Poisoned(worker)) => worker.into_inner().check_alive(),
-        Err(std::sync::TryLockError::WouldBlock) => {}
+        Err(TryLockError::Poisoned(worker)) => worker.into_inner().check_alive(),
+        Err(TryLockError::WouldBlock) => {}
     }
 }
 
@@ -318,12 +286,5 @@ fn kill(pid: libc::pid_t) {
         if error.raw_os_error() != Some(libc::ESRCH) {
             tracing::error!(dependency = "worker", pid, %error, "worker kill failed");
         }
-    }
-}
-
-impl Drop for Worker {
-    /// Requests termination on normal shutdown or unwinding, without reaping.
-    fn drop(&mut self) {
-        kill(self.pid);
     }
 }

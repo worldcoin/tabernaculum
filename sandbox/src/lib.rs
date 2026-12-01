@@ -8,16 +8,19 @@
 
 mod connection;
 #[cfg(target_os = "linux")]
-mod process;
+mod direct;
+#[cfg(target_os = "linux")]
+mod jail;
 mod seccomp;
 mod transport;
 
 pub use connection::{ConnectionConfig, ConnectionError};
 #[cfg(target_os = "linux")]
-pub use process::{
-    SandboxConfig, StartingWorker, WORKER_UID, Worker, WorkerError, WorkerOutput,
-    check_alive_if_idle,
+pub use direct::{
+    DIRECT_WORKER_UID, DirectWorker, DirectWorkerError, StartingDirectWorker, check_alive_if_idle,
 };
+#[cfg(target_os = "linux")]
+pub use jail::{SandboxConfig, WorkerOutput};
 pub use seccomp::{SeccompPolicy, SeccompPolicyBuilder, SeccompPolicyError};
 /// The worker bundle format and enclave-side bootstrap.
 pub use tabernaculum_bundle as bundle;

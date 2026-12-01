@@ -33,6 +33,6 @@ required-features = ["test-worker"]
 test = false
 
 [[test]]
-name = "process"
+name = "sandbox"
 required-features = ["test-worker"]
 harness = false
