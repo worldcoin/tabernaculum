@@ -34,33 +34,6 @@ pub const MAX_APPLICATION_CONFIG_BYTES: usize = 16 * 1024;
 /// Hard format ceiling; the measured boot configuration must choose its own smaller budget.
 pub const MAX_BUNDLE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Deployment metadata for one executable. It provides integrity, not authenticity.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    /// Version 4 contains one executable; version 5 also carries application configuration.
-    pub manifest_version: u32,
-    /// Lowercase hex SHA-384 of the entire executable.
-    pub sha384: String,
-    /// Exact nonzero executable bytes following the declared metadata.
-    pub size: u64,
-    /// Host-selected startup configuration, outside enclave measurements.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub application_config: Option<serde_json::Value>,
-}
-
-/// Verified executable and its fixed sandbox root, held for the worker lifetime.
-pub struct VerifiedRuntime {
-    /// Read-only executable descriptor passed directly to Minijail.
-    pub binary: File,
-    /// Fresh root containing only the verified executable; no write handles survive.
-    pub root: TempDir,
-    /// SHA-384 checked against the transferred executable (not a publisher identity).
-    pub sha384: String,
-    /// Host-selected startup configuration; the application validates its own schema.
-    pub application_config: Option<serde_json::Value>,
-}
-
 /// Redacted failures; no untrusted paths, manifest text or model bytes are included.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -90,6 +63,33 @@ pub enum Error {
     UnusableStaging,
 }
 
+/// Deployment metadata for one executable. It provides integrity, not authenticity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// Version 4 contains one executable; version 5 also carries application configuration.
+    pub manifest_version: u32,
+    /// Lowercase hex SHA-384 of the entire executable.
+    pub sha384: String,
+    /// Exact nonzero executable bytes following the declared metadata.
+    pub size: u64,
+    /// Host-selected startup configuration, outside enclave measurements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_config: Option<serde_json::Value>,
+}
+
+/// Verified executable and its fixed sandbox root, held for the worker lifetime.
+pub struct VerifiedRuntime {
+    /// Read-only executable descriptor passed directly to Minijail.
+    pub binary: File,
+    /// Fresh root containing only the verified executable; no write handles survive.
+    pub root: TempDir,
+    /// SHA-384 checked against the transferred executable (not a publisher identity).
+    pub sha384: String,
+    /// Host-selected startup configuration; the application validates its own schema.
+    pub application_config: Option<serde_json::Value>,
+}
+
 impl Manifest {
     /// Validates declared metadata and the executable budget before creating any files.
     pub fn validate(&self, max_bundle_bytes: u64) -> Result<(), Error> {
@@ -107,11 +107,7 @@ impl Manifest {
         if !valid_configuration
             || self.size == 0
             || self.size > max_bundle_bytes
-            || self.sha384.len() != 96
-            || !self
-                .sha384
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !is_valid_sha384_hex(&self.sha384)
         {
             return Err(Error::InvalidManifest);
         }
@@ -154,18 +150,7 @@ pub fn receive(
         .create_new(true)
         .mode(0o600)
         .open(&worker_path)?;
-    let mut digest = Sha384::new();
-    let mut remaining = manifest.size;
-    let mut buffer = [0_u8; 64 * 1024];
-    while remaining != 0 {
-        let length = remaining.min(buffer.len() as u64) as usize;
-        reader.read_exact(&mut buffer[..length])?;
-        digest.update(&buffer[..length]);
-        file.write_all(&buffer[..length])?;
-        remaining -= length as u64;
-    }
-
-    if hex::encode(digest.finalize()) != manifest.sha384 {
+    if copy_and_hash(reader, &mut file, manifest.size)? != manifest.sha384 {
         return Err(Error::DigestMismatch);
     }
     file.set_permissions(fs::Permissions::from_mode(0o555))?;
@@ -175,14 +160,7 @@ pub fn receive(
     }
 
     let mut binary = File::open(&worker_path)?;
-    let mut header = [0_u8; 20];
-    binary.read_exact(&mut header)?;
-    if &header[..7] != b"\x7fELF\x02\x01\x01"
-        || ![2, 3].contains(&u16::from_le_bytes([header[16], header[17]]))
-        || u16::from_le_bytes([header[18], header[19]]) != 62
-    {
-        return Err(Error::InvalidExecutable);
-    }
+    validate_elf_header(&mut binary)?;
     // Only now allow the unprivileged worker to traverse its root. Minijail binds it read-only.
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755))?;
     Ok(VerifiedRuntime {
@@ -215,21 +193,56 @@ pub fn package(
     }
 
     let mut file = File::open(executable)?;
+    let digest = copy_and_hash(&mut file, writer, manifest.size)?;
+    if file.read(&mut [0])? != 0 || digest != manifest.sha384 {
+        return Err(Error::DigestMismatch);
+    }
+
+    Ok(())
+}
+
+/// Streams exactly `size` bytes from `reader` into `writer`, returning their lowercase hex SHA-384.
+fn copy_and_hash(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    mut remaining: u64,
+) -> io::Result<String> {
     let mut digest = Sha384::new();
-    let mut remaining = manifest.size;
     let mut buffer = [0_u8; 64 * 1024];
     while remaining != 0 {
         let length = remaining.min(buffer.len() as u64) as usize;
-        file.read_exact(&mut buffer[..length])?;
+        reader.read_exact(&mut buffer[..length])?;
         digest.update(&buffer[..length]);
         writer.write_all(&buffer[..length])?;
         remaining -= length as u64;
     }
+    Ok(hex::encode(digest.finalize()))
+}
 
-    if file.read(&mut [0])? != 0 || hex::encode(digest.finalize()) != manifest.sha384 {
-        return Err(Error::DigestMismatch);
+fn is_valid_sha384_hex(digest: &str) -> bool {
+    digest.len() == 96
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_elf_header(binary: &mut File) -> Result<(), Error> {
+    // 64-bit (2), little-endian (1), ELF version 1 (1).
+    const ELF_64_LE_V1: &[u8; 7] = b"\x7fELF\x02\x01\x01";
+    const ET_EXEC: u16 = 2;
+    const ET_DYN: u16 = 3;
+    const EM_X86_64: u16 = 62;
+
+    let mut header = [0_u8; 20];
+    binary.read_exact(&mut header)?;
+    let elf_type = u16::from_le_bytes([header[16], header[17]]);
+    let machine = u16::from_le_bytes([header[18], header[19]]);
+    if &header[..7] != ELF_64_LE_V1
+        || ![ET_EXEC, ET_DYN].contains(&elf_type)
+        || machine != EM_X86_64
+    {
+        return Err(Error::InvalidExecutable);
     }
-
     Ok(())
 }
 

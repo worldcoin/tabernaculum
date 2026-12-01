@@ -11,13 +11,6 @@ const DEFAULT_POLICY: &str = include_str!("../worker.policy");
 /// Entries that hold the sandbox's launch, IPC and process model together.
 const LOCKED: [&str; 5] = ["execveat", "getsockname", "getpeername", "clone", "clone3"];
 
-/// Ordered `syscall: rule` entries in Minijail's policy syntax.
-#[derive(Clone, Debug)]
-pub struct Policy {
-    entries: Vec<(String, String)>,
-    error: Option<PolicyError>,
-}
-
 /// An adjustment the policy rejects; reported by [`Policy::render`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
@@ -38,6 +31,12 @@ pub enum PolicyError {
     Duplicate(String),
 }
 
+/// Ordered `syscall: rule` entries in Minijail's policy syntax.
+#[derive(Clone, Debug)]
+pub struct Policy {
+    state: Result<Vec<(String, String)>, PolicyError>,
+}
+
 impl Policy {
     /// The reviewed policy every worker starts from.
     ///
@@ -51,13 +50,16 @@ impl Policy {
     /// Adds or replaces one syscall's rule, e.g. `allow("sched_getaffinity", "1")`.
     #[must_use]
     pub fn allow(mut self, syscall: &str, rule: &str) -> Self {
+        let Ok(entries) = &mut self.state else {
+            return self;
+        };
         if let Err(error) = check_change(syscall).and_then(|()| check_rule(syscall, rule)) {
-            self.error.get_or_insert(error);
+            self.state = Err(error);
             return self;
         }
-        match self.entries.iter_mut().find(|(name, _)| name == syscall) {
+        match entries.iter_mut().find(|(name, _)| name == syscall) {
             Some(entry) => entry.1 = rule.to_owned(),
-            None => self.entries.push((syscall.to_owned(), rule.to_owned())),
+            None => entries.push((syscall.to_owned(), rule.to_owned())),
         }
         self
     }
@@ -65,15 +67,17 @@ impl Policy {
     /// Removes one syscall, so calling it kills the worker.
     #[must_use]
     pub fn deny(mut self, syscall: &str) -> Self {
+        let Ok(entries) = &mut self.state else {
+            return self;
+        };
         if let Err(error) = check_change(syscall) {
-            self.error.get_or_insert(error);
+            self.state = Err(error);
             return self;
         }
-        let before = self.entries.len();
-        self.entries.retain(|(name, _)| name != syscall);
-        if self.entries.len() == before {
-            self.error
-                .get_or_insert(PolicyError::Unknown(syscall.to_owned()));
+        let before = entries.len();
+        entries.retain(|(name, _)| name != syscall);
+        if entries.len() == before {
+            self.state = Err(PolicyError::Unknown(syscall.to_owned()));
         }
         self
     }
@@ -83,11 +87,12 @@ impl Policy {
     /// # Errors
     /// Returns the first rejected adjustment.
     pub fn render(&self) -> Result<String, PolicyError> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
-        }
+        let entries = match &self.state {
+            Ok(entries) => entries,
+            Err(error) => return Err(error.clone()),
+        };
         let mut text = String::new();
-        for (name, rule) in &self.entries {
+        for (name, rule) in entries {
             let _ = writeln!(text, "{name}: {rule}");
         }
         Ok(text)
@@ -110,10 +115,7 @@ impl Policy {
             }
             entries.push((name.to_owned(), rule.to_owned()));
         }
-        Ok(Self {
-            entries,
-            error: None,
-        })
+        Ok(Self { state: Ok(entries) })
     }
 }
 

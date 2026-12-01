@@ -20,6 +20,34 @@ pub use jail::{SandboxConfig, WORKER_UID, WorkerOutput};
 #[link(name = "cap")]
 unsafe extern "C" {}
 
+/// File descriptor carrying framed worker IPC inside the jailed child.
+const IPC_FD: i32 = 3;
+/// Temporary descriptor holding the verified executable until `execveat`.
+const BINARY_FD: i32 = 4;
+
+/// Launch failures; failures after launch go through the enclave's exit handler.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerError {
+    /// Invalid trusted root or resource configuration, rejected before forking.
+    #[error("invalid worker sandbox: {0}")]
+    InvalidSandbox(&'static str),
+    /// Required whole-process seccomp termination is unavailable or blocked.
+    #[error("worker requires kernel support for seccomp KILL_PROCESS: {0}")]
+    UnsupportedKernel(#[source] io::Error),
+    /// Socket, runtime root or policy storage failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Minijail could not launch or configure the worker.
+    #[error(transparent)]
+    Jail(#[from] minijail::Error),
+    /// The seccomp policy has a rejected adjustment.
+    #[error(transparent)]
+    Policy(#[from] crate::PolicyError),
+    /// Invalid limits, or the worker failed before its readiness frame.
+    #[error(transparent)]
+    Connection(#[from] ConnectionError),
+}
+
 /// Owns one worker for the enclave's lifetime. Fatal failures terminate the enclave.
 pub struct Worker {
     /// Closes permanently after the first fatal failure.
@@ -72,7 +100,7 @@ impl Worker {
         let (rpc, child) = UnixStream::pair()?;
         let jail = sandbox.create_jail()?;
         // Minijail points stdio missing from this list at /dev/null.
-        let mut fds = vec![(child.as_raw_fd(), 3), (binary.as_raw_fd(), 4)];
+        let mut fds = vec![(child.as_raw_fd(), IPC_FD), (binary.as_raw_fd(), BINARY_FD)];
         let pipes = match &sandbox.output {
             WorkerOutput::Discard => None,
             WorkerOutput::Inherit => {
@@ -93,12 +121,12 @@ impl Worker {
         // run_fd_remap uses LD_PRELOAD, which would let a supplied loader run before seccomp.
         let pid = unsafe { jail.fork_remap(&fds)? };
         if pid == 0 {
-            // SAFETY: FD 4 is the executable. Close it on exec; only IPC and stdio survive.
+            // SAFETY: BINARY_FD is the executable. Close it on exec; only IPC and stdio survive.
             unsafe {
-                if libc::fcntl(4, libc::F_SETFD, libc::FD_CLOEXEC) == 0 {
+                if libc::fcntl(BINARY_FD, libc::F_SETFD, libc::FD_CLOEXEC) == 0 {
                     libc::syscall(
                         libc::SYS_execveat,
-                        4,
+                        BINARY_FD,
                         c"".as_ptr(),
                         argv.as_ptr(),
                         envp.as_ptr(),
@@ -141,14 +169,17 @@ impl Worker {
     #[tracing::instrument(skip_all, fields(dependency = "worker", pid = self.pid))]
     pub fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, ConnectionError> {
         self.check_alive();
-        let result = self.connection.exchange(request);
-        if let Some(error) = self.connection.failure().cloned() {
-            tracing::error!(dependency = "worker", pid = self.pid, %error, "worker exchange failed");
-            kill(self.pid);
-            (self.on_fatal)(error);
+        match self.connection.exchange(request) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                if let Some(fatal) = self.connection.failure().cloned() {
+                    tracing::error!(dependency = "worker", pid = self.pid, error = %fatal, "worker exchange failed");
+                    kill(self.pid);
+                    (self.on_fatal)(fatal);
+                }
+                Err(error)
+            }
         }
-
-        result
     }
 
     /// Ends the worker after the caller rejects one of its responses.
@@ -298,27 +329,4 @@ impl Drop for Worker {
     fn drop(&mut self) {
         kill(self.pid);
     }
-}
-
-/// Launch failures; failures after launch go through the enclave's exit handler.
-#[derive(Debug, thiserror::Error)]
-pub enum WorkerError {
-    /// Invalid trusted root or resource configuration, rejected before forking.
-    #[error("invalid worker sandbox: {0}")]
-    InvalidSandbox(&'static str),
-    /// Required whole-process seccomp termination is unavailable or blocked.
-    #[error("worker requires kernel support for seccomp KILL_PROCESS: {0}")]
-    UnsupportedKernel(#[source] io::Error),
-    /// Socket, runtime root or policy storage failed.
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    /// Minijail could not launch or configure the worker.
-    #[error(transparent)]
-    Jail(#[from] minijail::Error),
-    /// The seccomp policy has a rejected adjustment.
-    #[error(transparent)]
-    Policy(#[from] crate::PolicyError),
-    /// Invalid limits, or the worker failed before its readiness frame.
-    #[error(transparent)]
-    Connection(#[from] ConnectionError),
 }

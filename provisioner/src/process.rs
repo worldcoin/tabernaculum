@@ -25,14 +25,19 @@ impl Drop for Running {
     }
 }
 
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
 pub async fn output(program: &str, args: &[&OsStr], deadline: Duration) -> Result<Vec<u8>> {
     let file = tempfile::NamedTempFile::new()?;
     to_file(program, args, deadline, file.path()).await?;
     let mut bytes = Vec::new();
     File::open(file.path())?
-        .take(1024 * 1024 + 1)
+        .take(MAX_OUTPUT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1024 * 1024, "command output exceeds limit");
+    ensure!(
+        bytes.len() <= MAX_OUTPUT_BYTES,
+        "command output exceeds limit"
+    );
     Ok(bytes)
 }
 

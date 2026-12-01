@@ -36,12 +36,12 @@ pub enum ConnectionError {
 }
 
 impl ConnectionError {
-    fn transport(error: io::Error) -> Self {
+    fn from_io(error: io::Error, on_timeout: Self) -> Self {
         if matches!(
             error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ) {
-            Self::RequestTimeout
+            on_timeout
         } else {
             Self::Transport(Arc::new(error))
         }
@@ -116,16 +116,13 @@ impl Connection {
         config.validate()?;
         stream
             .set_nonblocking(false)
-            .map_err(ConnectionError::transport)?;
+            .map_err(|error| ConnectionError::Transport(Arc::new(error)))?;
         let ready = transport::read_frame(
             &mut stream,
             config.max_ready_bytes,
             Instant::now() + config.startup_timeout,
         )
-        .map_err(|error| match ConnectionError::transport(error) {
-            ConnectionError::RequestTimeout => ConnectionError::StartupTimeout,
-            error => error,
-        })?;
+        .map_err(|error| ConnectionError::from_io(error, ConnectionError::StartupTimeout))?;
 
         Ok((
             Self {
@@ -136,6 +133,7 @@ impl Connection {
         ))
     }
 
+    /// The first fatal error that closed this connection, if any.
     pub(crate) fn failure(&self) -> Option<&ConnectionError> {
         match &self.state {
             State::Open(_) => None,
@@ -164,7 +162,7 @@ impl Connection {
             Err(io_error) => {
                 // Any wire or timeout error may leave framing out of sync, so drop the socket
                 // and record the failure for subsequent calls.
-                let error = ConnectionError::transport(io_error);
+                let error = ConnectionError::from_io(io_error, ConnectionError::RequestTimeout);
                 self.close(error.clone());
                 Err(error)
             }
