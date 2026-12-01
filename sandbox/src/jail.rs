@@ -12,7 +12,7 @@ use std::{
 
 use minijail::Minijail;
 
-use crate::{Limits, Policy, WorkerError};
+use crate::{Limits, SeccompPolicy, WorkerError};
 
 /// Reserved exclusively for the worker inside the enclave, never the broker.
 pub const WORKER_UID: u32 = 65532;
@@ -24,8 +24,9 @@ pub struct SandboxConfig<'a> {
     pub root: &'a Path,
     /// Worker resource limits.
     pub limits: Limits,
-    /// Seccomp policy, usually [`Policy::default_worker`] or built with [`crate::PolicyBuilder`].
-    pub policy: &'a Policy,
+    /// Seccomp policy, usually [`SeccompPolicy::default_worker`] or built with
+    /// [`crate::SeccompPolicyBuilder`].
+    pub policy: &'a SeccompPolicy,
     /// Worker stdout/stderr. Its bytes may contain biometric diagnostics: anything other than
     /// [`WorkerOutput::Discard`] belongs only in builds whose output never reaches production logs.
     pub output: WorkerOutput,

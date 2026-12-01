@@ -13,8 +13,8 @@ A closed worker executable reaches the enclave once at boot, is verified, and ru
 Workers start from the reviewed seccomp policy in `sandbox/worker.policy`. An enclave adjusts single entries in code; the launch, IPC and process-creation entries are locked:
 
 ```rust
-static POLICY: LazyLock<Policy> = LazyLock::new(|| {
-    Policy::builder()
+static POLICY: LazyLock<SeccompPolicy> = LazyLock::new(|| {
+    SeccompPolicy::builder()
         .allow("sched_setaffinity", "1")
         .build()
         .expect("valid seccomp policy")

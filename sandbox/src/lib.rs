@@ -7,18 +7,18 @@
 #![deny(clippy::all, missing_docs)]
 
 mod connection;
-mod policy;
 #[cfg(target_os = "linux")]
 mod process;
+mod seccomp;
 mod transport;
 
 pub use connection::{ConnectionConfig, ConnectionError};
-pub use policy::{Policy, PolicyBuilder, PolicyError};
 #[cfg(target_os = "linux")]
 pub use process::{
     SandboxConfig, StartingWorker, WORKER_UID, Worker, WorkerError, WorkerOutput,
     check_alive_if_idle,
 };
+pub use seccomp::{SeccompPolicy, SeccompPolicyBuilder, SeccompPolicyError};
 /// The worker bundle format and enclave-side bootstrap.
 pub use tabernaculum_bundle as bundle;
 
