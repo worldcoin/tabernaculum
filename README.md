@@ -70,6 +70,17 @@ let response = lease.exchange(request).await?;
 lease.retire();
 ```
 
+`OneShotPool` makes this the only option: each worker serves exactly one request, then is killed
+and replaced, also when the caller gives up mid-request. It exposes no leases, so a used worker
+can never return to the pool:
+
+```rust
+let pool = OneShotPool::start(launcher, config, pool_failed).await?;
+let response = pool.exchange_checked(request, |response| decodes(response)).await?;
+```
+
+A rejected response counts as a worker failure.
+
 The health check also ends the enclave through the fatal handler once the launcher exits.
 
 With `WorkerOutput::Capture`, the pool drains every worker's stdout and stderr itself and

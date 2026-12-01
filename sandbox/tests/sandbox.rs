@@ -7,8 +7,8 @@ use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, process::Command, 
 #[cfg(target_os = "linux")]
 use tabernaculum::{
     ConnectionConfig, ConnectionError, DIRECT_WORKER_UID, DirectWorker, DirectWorkerError,
-    Launcher, Limits, OutputStream, POOL_UID_BASE, Pool, PoolConfig, PoolError, RestartPolicy,
-    SandboxConfig, SeccompPolicy, WorkerOutput,
+    Launcher, Limits, OneShotPool, OutputStream, POOL_UID_BASE, Pool, PoolConfig, PoolError,
+    RestartPolicy, SandboxConfig, SeccompPolicy, WorkerOutput,
 };
 
 #[cfg(target_os = "linux")]
@@ -121,6 +121,20 @@ async fn wait_for(pool: &Pool, done: impl Fn(&Pool) -> bool) {
         assert!(
             std::time::Instant::now() < deadline,
             "pool state not reached: {:?}",
+            pool.status()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Polls a one-shot pool until its replacement is ready, for up to three seconds.
+async fn wait_for_one_shot(pool: &OneShotPool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !pool.status().is_full() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no replacement: {:?}",
             pool.status()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -262,6 +276,33 @@ async fn pool_case(
             assert_eq!(children(launcher).len(), 3);
             pool.shutdown().await;
             assert!(children(broker).is_empty());
+        }
+        "pool-one-shot" => {
+            let pool = OneShotPool::start(launcher, pool_config(1, 5), pool_fatal).await?;
+            let [launcher] = children(broker)[..] else {
+                panic!("the broker must only parent the launcher");
+            };
+            // Every request lands on a fresh process, even with one slot.
+            for _ in 0..3 {
+                wait_for_one_shot(&pool).await;
+                assert_eq!(pool.exchange(request(236)).await?, 1_u32.to_le_bytes());
+            }
+            assert!(matches!(
+                pool.exchange_checked(request(1), |_| false).await,
+                Err(PoolError::Worker(ConnectionError::Protocol))
+            ));
+            wait_for_one_shot(&pool).await;
+            assert_eq!(pool.status().recent_failures, 1);
+            // A cancelled request still retires its worker.
+            let cancelled =
+                tokio::time::timeout(Duration::from_millis(50), pool.exchange(request(237))).await;
+            assert!(cancelled.is_err());
+            wait_for_one_shot(&pool).await;
+            assert_eq!(pool.exchange(request(236)).await?, 1_u32.to_le_bytes());
+            // Retired workers were reaped, not left as zombies.
+            wait_for_one_shot(&pool).await;
+            assert_eq!(children(launcher).len(), 1);
+            pool.shutdown().await;
         }
         "pool-capture" => {
             let settings = PoolConfig {
@@ -937,6 +978,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("pool-supervised", None),
         ("pool-invalid-sandbox", None),
         ("pool-capture", None),
+        ("pool-one-shot", None),
         ("pool-capture-overflow", None),
         ("pool-cancelled-exchange", None),
         ("pool-shutdown", None),

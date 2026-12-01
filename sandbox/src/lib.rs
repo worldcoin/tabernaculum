@@ -29,7 +29,7 @@ pub use pool::{
     POOL_UID_BASE, PoolConfig, PoolError, PoolStatus, RestartPolicy, WorkerId,
 };
 #[cfg(target_os = "linux")]
-pub use pool::{Launcher, Lease, Pool};
+pub use pool::{Launcher, Lease, OneShotPool, Pool};
 pub use seccomp::{SeccompPolicy, SeccompPolicyBuilder, SeccompPolicyError};
 /// The worker bundle format and enclave-side bootstrap.
 pub use tabernaculum_bundle as bundle;

@@ -244,13 +244,18 @@ impl<B: Backend> Core<B> {
             core: Arc::clone(self),
             id,
             worker: Some(worker),
+            one_shot: false,
         })
     }
 
-    /// Returns a lease's worker: to `Idle`, to a drain task, or to retirement.
-    fn release(self: &Arc<Self>, id: WorkerId, worker: B::Worker) {
+    /// Returns a lease's worker: to `Idle`, to a drain task, or to retirement. A one-shot
+    /// lease always retires, also after a cancelled exchange.
+    fn release(self: &Arc<Self>, id: WorkerId, worker: B::Worker, one_shot: bool) {
         if let Some(error) = worker.failure().cloned() {
             return self.retire(id, worker, Retirement::Failed(error));
+        }
+        if one_shot {
+            return self.retire(id, worker, Retirement::Killed);
         }
         let mut state = lock(&self.state);
         let shutdown = state.shutdown;
@@ -703,6 +708,13 @@ impl<B: Backend> Pool<B> {
         self.core.acquire().await
     }
 
+    /// Like `acquire`, but every release path retires the worker.
+    pub(super) async fn acquire_one_shot(&self) -> Result<Lease<B>, PoolError> {
+        let mut lease = self.core.acquire().await?;
+        lease.one_shot = true;
+        Ok(lease)
+    }
+
     /// Sends one request to an idle worker and returns the response undecoded.
     ///
     /// # Cancel safety
@@ -794,6 +806,8 @@ pub struct Lease<B: Backend> {
     core: Arc<Core<B>>,
     id: WorkerId,
     worker: Option<B::Worker>,
+    /// Set by `OneShotPool`: release always retires, even after a cancelled exchange.
+    one_shot: bool,
 }
 
 impl<B: Backend> Lease<B> {
@@ -839,6 +853,11 @@ impl<B: Backend> Lease<B> {
         }
     }
 
+    /// Returns an unused one-shot worker to the pool; for a request rejected before sending.
+    pub(super) fn keep(&mut self) {
+        self.one_shot = false;
+    }
+
     /// Retires the worker after it broke protocol; this counts toward the crash-loop limit.
     /// To drop a valid response the application merely rejects, use [`Lease::retire`].
     pub fn fail(mut self) {
@@ -853,7 +872,7 @@ impl<B: Backend> Drop for Lease<B> {
     /// Returns the worker to the pool, draining or retiring it as its state requires.
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            self.core.release(self.id, worker);
+            self.core.release(self.id, worker, self.one_shot);
         }
     }
 }
