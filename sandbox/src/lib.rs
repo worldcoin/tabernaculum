@@ -13,7 +13,7 @@ mod process;
 mod transport;
 
 pub use connection::{ConnectionConfig, ConnectionError};
-pub use policy::{Policy, PolicyError};
+pub use policy::{Policy, PolicyBuilder, PolicyError};
 #[cfg(target_os = "linux")]
 pub use process::{
     SandboxConfig, StartingWorker, WORKER_UID, Worker, WorkerError, WorkerOutput,

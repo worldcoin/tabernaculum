@@ -11,7 +11,7 @@ const DEFAULT_POLICY: &str = include_str!("../worker.policy");
 /// Entries that hold the sandbox's launch, IPC and process model together.
 const LOCKED: [&str; 5] = ["execveat", "getsockname", "getpeername", "clone", "clone3"];
 
-/// An adjustment the policy rejects; reported by [`Policy::render`].
+/// An adjustment the policy rejects; reported by [`PolicyBuilder::build`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
     /// The entry belongs to the sandbox model and cannot change.
@@ -31,10 +31,10 @@ pub enum PolicyError {
     Duplicate(String),
 }
 
-/// Ordered `syscall: rule` entries in Minijail's policy syntax.
-#[derive(Clone, Debug)]
+/// A validated seccomp policy in Minijail's policy syntax.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
-    state: Result<Vec<(String, String)>, PolicyError>,
+    rendered: String,
 }
 
 impl Policy {
@@ -44,9 +44,34 @@ impl Policy {
     /// Never: the embedded default is checked by this crate's tests.
     #[must_use]
     pub fn default_worker() -> Self {
-        Self::parse(DEFAULT_POLICY).expect("embedded default seccomp policy is valid")
+        Self::builder()
+            .build()
+            .expect("embedded default seccomp policy is valid")
     }
 
+    /// Starts a builder pre-populated with the reviewed default policy.
+    ///
+    /// # Panics
+    /// Never: the embedded default is checked by this crate's tests.
+    #[must_use]
+    pub fn builder() -> PolicyBuilder {
+        PolicyBuilder::parse(DEFAULT_POLICY).expect("embedded default seccomp policy is valid")
+    }
+
+    /// The rendered Minijail policy text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.rendered
+    }
+}
+
+/// Adjusts the reviewed default policy before freezing it into a [`Policy`].
+#[derive(Clone, Debug)]
+pub struct PolicyBuilder {
+    state: Result<Vec<(String, String)>, PolicyError>,
+}
+
+impl PolicyBuilder {
     /// Adds or replaces one syscall's rule, e.g. `allow("sched_getaffinity", "1")`.
     #[must_use]
     pub fn allow(mut self, syscall: &str, rule: &str) -> Self {
@@ -82,20 +107,17 @@ impl Policy {
         self
     }
 
-    /// Renders the policy for Minijail.
+    /// Validates all adjustments and freezes the policy for Minijail.
     ///
     /// # Errors
     /// Returns the first rejected adjustment.
-    pub fn render(&self) -> Result<String, PolicyError> {
-        let entries = match &self.state {
-            Ok(entries) => entries,
-            Err(error) => return Err(error.clone()),
-        };
-        let mut text = String::new();
+    pub fn build(self) -> Result<Policy, PolicyError> {
+        let entries = self.state?;
+        let mut rendered = String::new();
         for (name, rule) in entries {
-            let _ = writeln!(text, "{name}: {rule}");
+            let _ = writeln!(rendered, "{name}: {rule}");
         }
-        Ok(text)
+        Ok(Policy { rendered })
     }
 
     fn parse(text: &str) -> Result<Self, PolicyError> {
@@ -148,7 +170,7 @@ fn check_rule(syscall: &str, rule: &str) -> Result<(), PolicyError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_POLICY, Policy, PolicyError};
+    use super::{DEFAULT_POLICY, Policy, PolicyBuilder, PolicyError};
 
     /// Today's rules, comments and blank lines dropped.
     fn default_rules() -> Vec<String> {
@@ -162,19 +184,19 @@ mod tests {
 
     #[test]
     fn the_rendered_default_matches_the_reviewed_policy_rule_for_rule() {
-        let rendered = Policy::default_worker().render().unwrap();
-        assert_eq!(rendered.lines().collect::<Vec<_>>(), default_rules());
+        let policy = Policy::default_worker();
+        assert_eq!(policy.as_str().lines().collect::<Vec<_>>(), default_rules());
     }
 
     #[test]
     fn allow_adds_or_replaces_and_deny_removes_single_entries() {
-        let rendered = Policy::default_worker()
+        let policy = Policy::builder()
             .allow("sched_setaffinity", "1")
             .allow("getrandom", "1")
             .deny("pause")
-            .render()
+            .build()
             .unwrap();
-        let lines: Vec<_> = rendered.lines().collect();
+        let lines: Vec<_> = policy.as_str().lines().collect();
         assert!(lines.contains(&"sched_setaffinity: 1"));
         assert!(lines.contains(&"getrandom: 1"));
         assert!(!lines.iter().any(|line| line.starts_with("pause:")));
@@ -189,55 +211,53 @@ mod tests {
     }
 
     #[test]
-    fn locked_invalid_and_unknown_adjustments_fail_rendering() {
-        for (policy, expected) in [
+    fn locked_invalid_and_unknown_adjustments_fail_building() {
+        for (builder, expected) in [
             (
-                Policy::default_worker().allow("execveat", "1"),
+                Policy::builder().allow("execveat", "1"),
                 PolicyError::Locked("execveat".into()),
             ),
             (
-                Policy::default_worker().deny("getsockname"),
+                Policy::builder().deny("getsockname"),
                 PolicyError::Locked("getsockname".into()),
             ),
             (
-                Policy::default_worker().allow("clone3", "1"),
+                Policy::builder().allow("clone3", "1"),
                 PolicyError::Locked("clone3".into()),
             ),
             (
-                Policy::default_worker().allow("Read", "1"),
+                Policy::builder().allow("Read", "1"),
                 PolicyError::InvalidSyscall("Read".into()),
             ),
             (
-                Policy::default_worker().allow("read", ""),
+                Policy::builder().allow("read", ""),
                 PolicyError::InvalidRule("read".into()),
             ),
             (
-                Policy::default_worker().allow("read", "1\nexecve: 1"),
+                Policy::builder().allow("read", "1\nexecve: 1"),
                 PolicyError::InvalidRule("read".into()),
             ),
             (
-                Policy::default_worker().deny("sched_setafinity"),
+                Policy::builder().deny("sched_setafinity"),
                 PolicyError::Unknown("sched_setafinity".into()),
             ),
         ] {
-            assert_eq!(policy.render(), Err(expected));
+            assert_eq!(builder.build(), Err(expected));
         }
     }
 
     #[test]
     fn the_first_rejected_adjustment_is_kept() {
-        let policy = Policy::default_worker()
-            .allow("execveat", "1")
-            .deny("missing");
-        assert_eq!(policy.render(), Err(PolicyError::Locked("execveat".into())));
+        let builder = Policy::builder().allow("execveat", "1").deny("missing");
+        assert_eq!(builder.build(), Err(PolicyError::Locked("execveat".into())));
     }
 
     #[test]
     fn parsing_rejects_duplicates_and_malformed_lines() {
         assert_eq!(
-            Policy::parse("read: 1\nread: 1\n").unwrap_err(),
+            PolicyBuilder::parse("read: 1\nread: 1\n").unwrap_err(),
             PolicyError::Duplicate("read".into())
         );
-        assert!(Policy::parse("read 1\n").is_err());
+        assert!(PolicyBuilder::parse("read 1\n").is_err());
     }
 }

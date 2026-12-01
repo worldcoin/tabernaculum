@@ -24,7 +24,7 @@ pub struct SandboxConfig<'a> {
     pub root: &'a Path,
     /// Worker resource limits.
     pub limits: Limits,
-    /// Seccomp policy, usually [`Policy::default_worker`] with per-entry adjustments.
+    /// Seccomp policy, usually [`Policy::default_worker`] or built with [`crate::PolicyBuilder`].
     pub policy: &'a Policy,
     /// Worker stdout/stderr. Its bytes may contain biometric diagnostics: anything other than
     /// [`WorkerOutput::Discard`] belongs only in builds whose output never reaches production logs.
@@ -128,7 +128,7 @@ impl SandboxConfig<'_> {
         }
         // SAFETY: memfd_create returned a newly owned descriptor.
         let mut policy = unsafe { File::from_raw_fd(fd) };
-        policy.write_all(self.policy.render()?.as_bytes())?;
+        policy.write_all(self.policy.as_str().as_bytes())?;
         jail.set_seccomp_filter_tsync();
         jail.parse_seccomp_filters(format!("/proc/self/fd/{}", policy.as_raw_fd()))?;
         jail.use_seccomp_filter();
