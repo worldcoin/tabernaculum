@@ -1,0 +1,526 @@
+//! The launcher process: the production backend that forks, kills and reaps pool workers.
+//!
+//! The launcher is forked while the enclave is single-threaded and stays single-threaded, so
+//! Minijail can fork from it at any time. It owns every pool worker as their parent: only it
+//! signals and reaps them, so a worker PID is never reused while the pool can still name it.
+//! Requests and replies travel over a `SOCK_SEQPACKET` pair; each spawned worker's IPC socket
+//! is passed back with `SCM_RIGHTS`.
+
+use std::{
+    collections::HashSet,
+    fs::File,
+    future::Future,
+    io,
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd, RawFd},
+        unix::net::UnixStream,
+    },
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use super::{
+    MAX_POOL_SIZE, POOL_UID_BASE, PoolConfig, PoolError, WorkerId,
+    core::{Backend, Endpoint, Pool},
+};
+use crate::{
+    ConnectionConfig, ConnectionError, SandboxConfig, WorkerOutput,
+    connection::Connection,
+    jail::{JailError, Launched, launch},
+    seqpacket::{AsyncSeqPacket, SeqPacket},
+};
+
+/// Bounds every launcher round trip; forking and reaping a jailed worker is fast.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const OP_SPAWN: u8 = 1;
+const OP_KILL: u8 = 2;
+const STATUS_OK: u8 = 0;
+const STATUS_ERR: u8 = 1;
+/// `op`, slot (`u32` LE) and PID (`i32` LE).
+const REQUEST_BYTES: usize = 9;
+/// Status byte and PID (`i32` LE).
+const REPLY_HEADER_BYTES: usize = 5;
+/// Header plus an error message of at most 256 bytes.
+const REPLY_BYTES: usize = REPLY_HEADER_BYTES + 256;
+
+enum Request {
+    Spawn { slot: u32 },
+    Kill { pid: libc::pid_t },
+}
+
+impl Request {
+    fn encode(&self) -> [u8; REQUEST_BYTES] {
+        let (op, slot, pid) = match *self {
+            Self::Spawn { slot } => (OP_SPAWN, slot, 0),
+            Self::Kill { pid } => (OP_KILL, 0, pid),
+        };
+        let mut bytes = [0; REQUEST_BYTES];
+        bytes[0] = op;
+        bytes[1..5].copy_from_slice(&slot.to_le_bytes());
+        bytes[5..9].copy_from_slice(&pid.to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != REQUEST_BYTES {
+            return None;
+        }
+        let slot = u32::from_le_bytes(bytes[1..5].try_into().expect("four bytes"));
+        let pid = libc::pid_t::from_le_bytes(bytes[5..9].try_into().expect("four bytes"));
+        match bytes[0] {
+            OP_SPAWN if (slot as usize) < MAX_POOL_SIZE => Some(Self::Spawn { slot }),
+            OP_KILL => Some(Self::Kill { pid }),
+            _ => None,
+        }
+    }
+}
+
+/// The forked launcher before the pool starts. Fork it with [`Launcher::fork`] from a
+/// single-threaded bootstrap, then pass it to [`crate::Pool::start`] inside the runtime.
+/// Dropping an unstarted launcher ends it.
+pub struct Launcher {
+    /// `None` once handed to the pool.
+    control: Option<SeqPacket>,
+    pid: libc::pid_t,
+    connection: ConnectionConfig,
+}
+
+impl Launcher {
+    /// Forks the launcher. Call from a single-threaded bootstrap before any runtime or keys
+    /// exist, like [`crate::DirectWorker::start`]; the launcher keeps a copy of this memory.
+    /// `sandbox_config.root` must stay unchanged for the pool's lifetime.
+    ///
+    /// # Errors
+    /// Returns an error for invalid configuration or a multi-threaded caller.
+    pub fn fork(
+        binary: &File,
+        sandbox_config: SandboxConfig<'_>,
+        connection_config: ConnectionConfig,
+    ) -> Result<Self, PoolError> {
+        if sandbox_config.output == WorkerOutput::Capture {
+            return Err(PoolError::InvalidConfig(
+                "pool workers cannot capture output",
+            ));
+        }
+        connection_config
+            .validate()
+            .map_err(|_| PoolError::InvalidConfig("invalid worker connection configuration"))?;
+        // Checked before forking, so a bad sandbox is a configuration error, not a failed launch.
+        sandbox_config
+            .create_jail(POOL_UID_BASE)
+            .map_err(|error| match error {
+                JailError::InvalidSandbox(reason) => PoolError::InvalidConfig(reason),
+                error => PoolError::Launch(error.to_string()),
+            })?;
+        let tasks = std::fs::read_dir("/proc/self/task")
+            .map_err(|error| PoolError::Launcher(format!("cannot count threads: {error}")))?
+            .count();
+        if tasks != 1 {
+            return Err(PoolError::MultiThreaded);
+        }
+        let (parent, child) = SeqPacket::pair().map_err(launcher_error)?;
+        // SAFETY: getpid has no preconditions.
+        let parent_pid = unsafe { libc::getpid() };
+        // SAFETY: The process is single-threaded, so the child may run ordinary Rust code.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(launcher_error(io::Error::last_os_error()));
+        }
+        if pid == 0 {
+            drop(parent);
+            serve(&child, binary, &sandbox_config, parent_pid);
+        }
+        drop(child);
+        Ok(Self {
+            control: Some(parent),
+            pid,
+            connection: connection_config,
+        })
+    }
+}
+
+impl Drop for Launcher {
+    /// An unstarted launcher exits once its control socket closes.
+    fn drop(&mut self) {
+        if let Some(control) = self.control.take() {
+            drop(control);
+            reap_launcher(self.pid, true);
+        }
+    }
+}
+
+impl Pool<LauncherConnection> {
+    /// Fills every slot through `launcher` and starts the supervisor. Must run inside a tokio
+    /// runtime with I/O and time enabled. `on_fatal` must exit the enclave immediately; it runs
+    /// on a crash loop or when the launcher fails.
+    ///
+    /// # Errors
+    /// Returns an error for invalid configuration or a worker that fails to start.
+    pub async fn start(
+        mut launcher: Launcher,
+        pool_config: PoolConfig,
+        on_fatal: fn(PoolError) -> !,
+    ) -> Result<Self, PoolError> {
+        pool_config.validate()?;
+        let control = launcher
+            .control
+            .take()
+            .expect("an unstarted launcher holds its control socket");
+        let connection = LauncherConnection {
+            control: Arc::new(tokio::sync::Mutex::new(Some(
+                AsyncSeqPacket::new(control).map_err(launcher_error)?,
+            ))),
+            pid: launcher.pid,
+            connection: launcher.connection.clone(),
+            reaped: AtomicBool::new(false),
+        };
+        Self::new(connection, pool_config, on_fatal).await
+    }
+}
+
+/// The pool's async side of the launcher; dropping it ends the launcher and its workers.
+pub struct LauncherConnection {
+    /// One round trip at a time; `None` once a round trip failed, since replies may no longer
+    /// match requests.
+    control: Arc<tokio::sync::Mutex<Option<AsyncSeqPacket>>>,
+    pid: libc::pid_t,
+    connection: ConnectionConfig,
+    /// Set once `shutdown` reaped the launcher.
+    reaped: AtomicBool,
+}
+
+impl LauncherConnection {
+    async fn request(&self, request: Request) -> Result<(libc::pid_t, Option<OwnedFd>), PoolError> {
+        let control = Arc::clone(&self.control);
+        // Its own task, so a cancelled launch or retire never cuts a round trip in half.
+        let round_trip = tokio::spawn(async move {
+            let mut control = control.lock().await;
+            let channel = control
+                .as_ref()
+                .ok_or_else(|| PoolError::Launcher("launcher connection closed".into()))?;
+            let mut reply = [0; REPLY_BYTES];
+            let exchanged = tokio::time::timeout(CONTROL_TIMEOUT, async {
+                channel.send(&request.encode()).await?;
+                channel.recv(&mut reply).await
+            })
+            .await;
+            match exchanged {
+                Ok(Ok((length, passed))) if length >= REPLY_HEADER_BYTES => {
+                    decode_reply(&request, &reply[..length], passed)
+                }
+                // A failed, short or timed-out round trip may leave a reply behind.
+                failed => {
+                    control.take();
+                    Err(match failed {
+                        Ok(Ok(_)) => PoolError::Launcher("truncated launcher reply".into()),
+                        Ok(Err(error)) => launcher_error(error),
+                        Err(_) => PoolError::Launcher("launcher timed out".into()),
+                    })
+                }
+            }
+        });
+        round_trip
+            .await
+            .map_err(|error| PoolError::Launcher(format!("launcher round trip failed: {error}")))?
+    }
+}
+
+fn decode_reply(
+    request: &Request,
+    reply: &[u8],
+    passed: Option<OwnedFd>,
+) -> Result<(libc::pid_t, Option<OwnedFd>), PoolError> {
+    let pid =
+        libc::pid_t::from_le_bytes(reply[1..REPLY_HEADER_BYTES].try_into().expect("four bytes"));
+    if reply[0] == STATUS_OK {
+        return Ok((pid, passed));
+    }
+    let message = String::from_utf8_lossy(&reply[REPLY_HEADER_BYTES..]).into_owned();
+    Err(match request {
+        Request::Spawn { .. } => PoolError::Launch(message),
+        Request::Kill { .. } => PoolError::Launcher(message),
+    })
+}
+
+impl Backend for LauncherConnection {
+    type Worker = PooledWorker;
+
+    async fn spawn(&self, id: WorkerId) -> Result<(PooledWorker, Vec<u8>), PoolError> {
+        let slot =
+            u32::try_from(id.slot).map_err(|_| PoolError::InvalidConfig("slot out of range"))?;
+        let (pid, socket) = self.request(Request::Spawn { slot }).await?;
+        let Some(socket) = socket else {
+            self.request(Request::Kill { pid }).await?;
+            return Err(PoolError::Launcher(
+                "spawn reply without a worker socket".into(),
+            ));
+        };
+        match Connection::open(UnixStream::from(socket), self.connection.clone()).await {
+            Ok((connection, ready)) => Ok((PooledWorker { pid, connection }, ready)),
+            Err(error) => {
+                self.request(Request::Kill { pid }).await?;
+                Err(PoolError::Launch(error.to_string()))
+            }
+        }
+    }
+
+    async fn kill(&self, worker: PooledWorker) -> Result<(), PoolError> {
+        self.request(Request::Kill { pid: worker.pid })
+            .await
+            .map(drop)
+    }
+
+    /// A busy control socket is skipped: that round trip reports a dead launcher itself.
+    fn is_alive(&self) -> bool {
+        let Ok(control) = self.control.try_lock() else {
+            return true;
+        };
+        control.as_ref().is_some_and(|fd| idle_open(fd.as_raw_fd()))
+    }
+
+    async fn shutdown(&self) {
+        if self.reaped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Closing the control socket makes the launcher kill and reap its workers, then exit.
+        let answering = self.control.lock().await.take().is_some();
+        let pid = self.pid;
+        if tokio::task::spawn_blocking(move || reap_launcher(pid, answering))
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                dependency = "worker_launcher",
+                pid,
+                "launcher reap task failed"
+            );
+        }
+    }
+}
+
+impl Drop for LauncherConnection {
+    /// Reaps the launcher if `shutdown` did not, off the runtime's worker threads.
+    fn drop(&mut self) {
+        if self.reaped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // A round trip still in flight holds the lock and its own handle; the socket then closes
+        // when that task ends, within `CONTROL_TIMEOUT`.
+        let answering = self
+            .control
+            .try_lock()
+            .map(|mut control| control.take().is_some())
+            .unwrap_or(true);
+        let pid = self.pid;
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || reap_launcher(pid, answering))),
+            Err(_) => reap_launcher(pid, answering),
+        }
+    }
+}
+
+/// Waits up to `CONTROL_TIMEOUT` for an answering launcher to exit, then kills it. A launcher
+/// that already failed a round trip is killed at once; its orphaned workers exit once their IPC
+/// sockets close.
+fn reap_launcher(pid: libc::pid_t, answering: bool) {
+    if answering && reaped_within(pid, CONTROL_TIMEOUT) {
+        return;
+    }
+    tracing::error!(
+        dependency = "worker_launcher",
+        pid,
+        answering,
+        "killing unresponsive worker launcher"
+    );
+    kill_and_reap(pid);
+}
+
+/// Reaps the launcher if it exits within `timeout`.
+fn reaped_within(pid: libc::pid_t, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let mut status = 0;
+        // SAFETY: The launcher is this process's own child and is reaped only here.
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            0 => return false,
+            reaped if reaped > 0 => return true,
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            _ => return true,
+        }
+    }
+}
+
+/// A pool worker reached through its IPC socket; the launcher holds its PID.
+pub struct PooledWorker {
+    pid: libc::pid_t,
+    connection: Connection,
+}
+
+impl Endpoint for PooledWorker {
+    fn exchange(
+        &mut self,
+        request: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>, ConnectionError>> + Send {
+        self.connection.exchange(request)
+    }
+
+    fn idle(&mut self) -> impl Future<Output = Result<(), ConnectionError>> + Send {
+        self.connection.idle()
+    }
+
+    fn in_flight(&self) -> bool {
+        self.connection.in_flight()
+    }
+
+    fn failure(&self) -> Option<&ConnectionError> {
+        self.connection.failure()
+    }
+
+    fn close(&mut self, error: ConnectionError) {
+        self.connection.close(error);
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.connection.poll_in_flight();
+        if self.connection.failure().is_some() {
+            return false;
+        }
+        // A worker still finishing a dropped exchange reports its own failure.
+        self.connection.raw_fd().is_none_or(idle_open)
+    }
+}
+
+/// An idle peer never writes, so readability or hangup means it exited or broke protocol.
+fn idle_open(fd: RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN | libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: poll reads and writes only this one owned pollfd.
+    match unsafe { libc::poll(&mut poll, 1, 0) } {
+        0 => true,
+        result if result > 0 => false,
+        _ => io::Error::last_os_error().kind() == io::ErrorKind::Interrupted,
+    }
+}
+
+/// The launcher's loop; it never returns and never logs, so it needs no subscriber threads.
+fn serve(
+    control: &SeqPacket,
+    binary: &File,
+    sandbox: &SandboxConfig<'_>,
+    parent: libc::pid_t,
+) -> ! {
+    // SAFETY: These calls affect only this process. Exiting without unwinding avoids running
+    // the parent's destructors in the copy.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != parent {
+            libc::_exit(1);
+        }
+    }
+    if close_inherited(&[control.as_raw_fd(), binary.as_raw_fd()]).is_err() {
+        // SAFETY: See above.
+        unsafe { libc::_exit(1) };
+    }
+
+    let mut live = HashSet::new();
+    let mut request = [0; REQUEST_BYTES + 1];
+    loop {
+        let length = match control.recv(&mut request) {
+            Ok((length, _)) => length,
+            // EOF or a broken control socket: the pool is gone.
+            Err(_) => break,
+        };
+        let sent = match Request::decode(&request[..length]) {
+            Some(Request::Spawn { slot }) => {
+                // Pool::start rejects captured output, so no pipe ends are dropped here.
+                match launch(binary, sandbox, POOL_UID_BASE + slot) {
+                    Ok(Launched { pid, rpc, .. }) => {
+                        live.insert(pid);
+                        control.send(&reply(STATUS_OK, pid, ""), Some(rpc.as_fd()))
+                    }
+                    Err(error) => control.send(&reply(STATUS_ERR, 0, &error.to_string()), None),
+                }
+            }
+            Some(Request::Kill { pid }) if live.remove(&pid) => {
+                kill_and_reap(pid);
+                control.send(&reply(STATUS_OK, pid, ""), None)
+            }
+            Some(Request::Kill { pid }) => {
+                control.send(&reply(STATUS_ERR, pid, "unknown worker"), None)
+            }
+            None => control.send(&reply(STATUS_ERR, 0, "malformed launcher request"), None),
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
+    for pid in live {
+        kill_and_reap(pid);
+    }
+    // SAFETY: See above.
+    unsafe { libc::_exit(0) }
+}
+
+fn reply(status: u8, pid: libc::pid_t, message: &str) -> Vec<u8> {
+    let mut reply = vec![status];
+    reply.extend_from_slice(&pid.to_le_bytes());
+    let mut end = message.len().min(REPLY_BYTES - REPLY_HEADER_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    reply.extend_from_slice(&message.as_bytes()[..end]);
+    reply
+}
+
+/// SIGKILL ends namespace PID 1 and every descendant; waiting cannot outlive that.
+/// The caller must own `pid` as an unreaped child so it cannot have been reused.
+fn kill_and_reap(pid: libc::pid_t) {
+    let mut status = 0;
+    // SAFETY: `pid` is an unreaped child of this process, so it cannot have been reused.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        while libc::waitpid(pid, &mut status, 0) < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
+}
+
+/// Closes every descriptor above stdio except `keep`, so the launcher holds no parent sockets.
+fn close_inherited(keep: &[RawFd]) -> io::Result<()> {
+    let mut keep: Vec<_> = keep
+        .iter()
+        .filter_map(|&fd| u32::try_from(fd).ok())
+        .collect();
+    keep.sort_unstable();
+    let mut low = 3;
+    for fd in keep.into_iter().chain([u32::MAX]) {
+        if fd > low {
+            // SAFETY: Closing descriptors owned only by this forked copy.
+            if unsafe { libc::syscall(libc::SYS_close_range, low, fd - 1, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        low = low.max(fd.saturating_add(1));
+    }
+    Ok(())
+}
+
+fn launcher_error(error: io::Error) -> PoolError {
+    let error = if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        "launcher timed out".to_owned()
+    } else {
+        error.to_string()
+    };
+    PoolError::Launcher(error)
+}

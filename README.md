@@ -30,6 +30,49 @@ COPY enclave.eif /home/enclave.eif
 
 Each `v*` tag publishes the image; the run summary shows its digest. Consumers pin a git tag until the API settles.
 
+## Worker pools
+
+`Launcher::fork` forks a single-threaded launcher at bootstrap, before any runtime exists. The
+launcher spawns, kills and reaps every pool worker, so the enclave can start threads first and
+replace workers later. `Pool::start` then fills every slot inside the tokio runtime. Slot `i` runs
+as UID `POOL_UID_BASE + i`, so each worker has its own `max_threads` budget:
+
+```rust
+let launcher = Launcher::fork(&runtime.binary, sandbox, connection)?;
+tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
+    let pool = Pool::start(launcher, PoolConfig { size: 4, ..PoolConfig::default() }, pool_failed).await?;
+    let response = pool.exchange(request).await?;
+    // ...
+    pool.shutdown().await;
+})
+```
+
+Workers announce readiness with `DEFAULT_READY_FRAME` (`b"ready"`); set `ready` to accept a frame
+that carries application data instead.
+
+A worker failure retires only that worker and returns `PoolError::Worker`. The pool replaces
+retired and killed workers, with jittered backoff after failures. More than
+`restart.max_failures` failures within `restart.window` call the fatal handler, so a request that
+crashes workers cannot be retried indefinitely. `status().is_full()` suits readiness. Size enclave
+memory for `size × address_space_bytes`.
+
+`acquire` waits for an idle worker in arrival order and has no timeout of its own: bound it with
+the caller's deadline, as with `DirectWorker::idle`. Both `acquire` and `exchange` are
+cancel-safe. An exchange dropped mid-request finishes in the background; its worker returns to
+the pool only afterwards, so `acquire` never hands out a busy worker.
+
+To wipe a worker after each request, retire it instead of returning it; replacements launch in
+parallel and do not count as failures:
+
+```rust
+let mut lease = pool.acquire().await?;
+let response = lease.exchange(request).await?;
+lease.retire();
+```
+
+The health check also ends the enclave through the fatal handler once the launcher exits. Pool
+workers support `WorkerOutput::Discard` and `Inherit`; `Launcher::fork` rejects `Capture`.
+
 ## Programmatic provisioning
 
 Applications with their own enclave lifecycle can call `provision` with a local executable:
