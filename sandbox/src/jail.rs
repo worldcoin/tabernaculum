@@ -7,12 +7,12 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::MetadataExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use minijail::Minijail;
 
-use crate::{Limits, Policy, WorkerError};
+use crate::{Limits, SeccompPolicy, WorkerError};
 
 /// Reserved exclusively for the worker inside the enclave, never the broker.
 pub const WORKER_UID: u32 = 65532;
@@ -24,8 +24,9 @@ pub struct SandboxConfig<'a> {
     pub root: &'a Path,
     /// Worker resource limits.
     pub limits: Limits,
-    /// Seccomp policy, usually [`Policy::default_worker`] with per-entry adjustments.
-    pub policy: &'a Policy,
+    /// Seccomp policy, usually [`SeccompPolicy::default_worker`] or built with
+    /// [`crate::SeccompPolicyBuilder`].
+    pub policy: &'a SeccompPolicy,
     /// Worker stdout/stderr. Its bytes may contain biometric diagnostics: anything other than
     /// [`WorkerOutput::Discard`] belongs only in builds whose output never reaches production logs.
     pub output: WorkerOutput,
@@ -48,39 +49,9 @@ pub enum WorkerOutput {
 impl SandboxConfig<'_> {
     /// Builds the same fail-closed sandbox for production and adversarial fixtures.
     pub(crate) fn create_jail(&self) -> Result<Minijail, WorkerError> {
-        if self.limits.address_space_bytes == 0
-            || self.limits.address_space_bytes > isize::MAX as u64
-            || !(1..=256).contains(&self.limits.max_threads)
-        {
-            return Err(WorkerError::InvalidSandbox("invalid resource limits"));
-        }
-        let root = self.root.canonicalize()?;
-        let metadata = root.metadata()?;
-        if root == Path::new("/")
-            || !metadata.is_dir()
-            || metadata.uid() != 0
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err(WorkerError::InvalidSandbox(
-                "runtime root must be a dedicated root-owned directory, not group/world writable",
-            ));
-        }
-
-        // TSYNC makes Minijail select KILL_PROCESS. Refuse its catchable SIGSYS fallback
-        // on old kernels: a forbidden syscall in an inference thread must kill all threads.
-        let mut action = libc::SECCOMP_RET_KILL_PROCESS;
-        // SAFETY: The kernel reads one initialized u32 and retains no pointer.
-        if unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_GET_ACTION_AVAIL,
-                0,
-                &mut action,
-            )
-        } != 0
-        {
-            return Err(WorkerError::UnsupportedKernel(io::Error::last_os_error()));
-        }
+        self.validate_limits()?;
+        let root = self.validate_root()?;
+        require_seccomp_kill_process()?;
 
         let mut jail = Minijail::new()?;
         jail.no_new_privs();
@@ -119,6 +90,36 @@ impl SandboxConfig<'_> {
             jail.set_rlimit(resource as i32, limit, limit)?;
         }
 
+        self.install_seccomp_policy(&mut jail)?;
+        Ok(jail)
+    }
+
+    fn validate_limits(&self) -> Result<(), WorkerError> {
+        if self.limits.address_space_bytes == 0
+            || self.limits.address_space_bytes > isize::MAX as u64
+            || !(1..=256).contains(&self.limits.max_threads)
+        {
+            return Err(WorkerError::InvalidSandbox("invalid resource limits"));
+        }
+        Ok(())
+    }
+
+    fn validate_root(&self) -> Result<PathBuf, WorkerError> {
+        let root = self.root.canonicalize()?;
+        let metadata = root.metadata()?;
+        if root == Path::new("/")
+            || !metadata.is_dir()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(WorkerError::InvalidSandbox(
+                "runtime root must be a dedicated root-owned directory, not group/world writable",
+            ));
+        }
+        Ok(root)
+    }
+
+    fn install_seccomp_policy(&self, jail: &mut Minijail) -> Result<(), WorkerError> {
         // The policy is built in the measured binary; never accept a worker policy path.
         // Minijail's Rust parser takes a path, so expose these bytes through a private memfd.
         // SAFETY: The name is NUL-terminated; the returned FD is checked and owned below.
@@ -128,10 +129,30 @@ impl SandboxConfig<'_> {
         }
         // SAFETY: memfd_create returned a newly owned descriptor.
         let mut policy = unsafe { File::from_raw_fd(fd) };
-        policy.write_all(self.policy.render()?.as_bytes())?;
+        policy.write_all(self.policy.as_str().as_bytes())?;
         jail.set_seccomp_filter_tsync();
         jail.parse_seccomp_filters(format!("/proc/self/fd/{}", policy.as_raw_fd()))?;
         jail.use_seccomp_filter();
-        Ok(jail)
+        Ok(())
     }
+}
+
+/// Ensures the kernel supports `SECCOMP_RET_KILL_PROCESS` so TSYNC does not fall back to SIGSYS.
+fn require_seccomp_kill_process() -> Result<(), WorkerError> {
+    // TSYNC makes Minijail select KILL_PROCESS. Refuse its catchable SIGSYS fallback
+    // on old kernels: a forbidden syscall in an inference thread must kill all threads.
+    let mut action = libc::SECCOMP_RET_KILL_PROCESS;
+    // SAFETY: The kernel reads one initialized u32 and retains no pointer.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_GET_ACTION_AVAIL,
+            0,
+            &mut action,
+        )
+    } != 0
+    {
+        return Err(WorkerError::UnsupportedKernel(io::Error::last_os_error()));
+    }
+    Ok(())
 }

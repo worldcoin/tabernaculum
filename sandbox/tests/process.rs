@@ -6,7 +6,7 @@ use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, process::Command, 
 
 #[cfg(target_os = "linux")]
 use tabernaculum::{
-    ConnectionConfig, ConnectionError, Limits, Policy, SandboxConfig, WORKER_UID, Worker,
+    ConnectionConfig, ConnectionError, Limits, SandboxConfig, SeccompPolicy, WORKER_UID, Worker,
     WorkerError, WorkerOutput,
 };
 
@@ -36,7 +36,8 @@ fn config() -> ConnectionConfig {
 }
 
 #[cfg(target_os = "linux")]
-static POLICY: std::sync::LazyLock<Policy> = std::sync::LazyLock::new(Policy::default_worker);
+static POLICY: std::sync::LazyLock<SeccompPolicy> =
+    std::sync::LazyLock::new(SeccompPolicy::default_worker);
 
 #[cfg(target_os = "linux")]
 /// Explicit test budgets; production must size these against its enclave memory reservation.
