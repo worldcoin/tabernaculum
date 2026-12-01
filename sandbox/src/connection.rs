@@ -12,6 +12,42 @@ use std::{
 
 use crate::transport;
 
+/// Payload-free errors; only [`ConnectionError::InvalidRequest`] leaves the connection usable.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ConnectionError {
+    /// The socket failed or the worker closed it.
+    #[error("worker socket I/O failed: {0}")]
+    Transport(Arc<io::Error>),
+    /// Limits or timeouts cannot be used.
+    #[error("invalid worker connection configuration")]
+    InvalidConfig,
+    /// The request is empty or over the byte limit; nothing was sent.
+    #[error("worker request is empty or exceeds the byte limit")]
+    InvalidRequest,
+    /// The worker did not answer within the request deadline.
+    #[error("worker request timed out")]
+    RequestTimeout,
+    /// The worker did not send its readiness frame in time.
+    #[error("worker startup timed out")]
+    StartupTimeout,
+    /// The caller rejected a response, so the worker's state is untrusted.
+    #[error("worker response violates the protocol")]
+    Protocol,
+}
+
+impl ConnectionError {
+    fn transport(error: io::Error) -> Self {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
+            Self::RequestTimeout
+        } else {
+            Self::Transport(Arc::new(error))
+        }
+    }
+}
+
 /// Enclave-owned limits, sized by the caller for its operation.
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
@@ -58,12 +94,17 @@ impl ConnectionConfig {
     }
 }
 
+#[derive(Debug)]
+enum State {
+    Open(UnixStream),
+    Closed(ConnectionError),
+}
+
 /// One exclusive synchronous connection. A failure permanently closes it.
 #[derive(Debug)]
 pub(crate) struct Connection {
-    stream: Option<UnixStream>,
+    state: State,
     config: ConnectionConfig,
-    failure: Option<ConnectionError>,
 }
 
 impl Connection {
@@ -88,82 +129,52 @@ impl Connection {
 
         Ok((
             Self {
-                stream: Some(stream),
+                state: State::Open(stream),
                 config,
-                failure: None,
             },
             ready,
         ))
     }
 
     pub(crate) fn failure(&self) -> Option<&ConnectionError> {
-        self.failure.as_ref()
+        match &self.state {
+            State::Open(_) => None,
+            State::Closed(error) => Some(error),
+        }
     }
 
     /// Sends one request and reads one response under a single deadline.
-    /// An oversized request is rejected before sending and leaves the connection usable.
+    /// An empty or oversized request is rejected before touching the socket and leaves the
+    /// connection usable; any I/O or timeout error permanently closes it.
     pub(crate) fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, ConnectionError> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
+        let stream = match &mut self.state {
+            State::Open(stream) => stream,
+            State::Closed(error) => return Err(error.clone()),
+        };
+        // Reject bad input before writing anything so the stream stays in sync and reusable.
         if request.is_empty() || request.len() > self.config.max_request_bytes {
             return Err(ConnectionError::InvalidRequest);
         }
 
         let deadline = Instant::now() + self.config.request_timeout;
-        let stream = self
-            .stream
-            .as_mut()
-            .expect("failed connections return before exchange");
-        let result = transport::write_frame(stream, request, deadline)
+        match transport::write_frame(stream, request, deadline)
             .and_then(|()| transport::read_frame(stream, self.config.max_response_bytes, deadline))
-            .map_err(ConnectionError::transport);
-        if let Err(error) = &result {
-            self.close(error.clone());
+        {
+            Ok(response) => Ok(response),
+            Err(io_error) => {
+                // Any wire or timeout error may leave framing out of sync, so drop the socket
+                // and record the failure for subsequent calls.
+                let error = ConnectionError::transport(io_error);
+                self.close(error.clone());
+                Err(error)
+            }
         }
-
-        result
     }
 
     /// Closes the connection for good, keeping the first failure.
     pub(crate) fn close(&mut self, error: ConnectionError) {
-        self.failure.get_or_insert(error);
-        self.stream.take();
-    }
-}
-
-/// Payload-free errors; only [`ConnectionError::InvalidRequest`] leaves the connection usable.
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum ConnectionError {
-    /// The socket failed or the worker closed it.
-    #[error("worker socket I/O failed: {0}")]
-    Transport(Arc<io::Error>),
-    /// Limits or timeouts cannot be used.
-    #[error("invalid worker connection configuration")]
-    InvalidConfig,
-    /// The request is empty or over the byte limit; nothing was sent.
-    #[error("worker request is empty or exceeds the byte limit")]
-    InvalidRequest,
-    /// The worker did not answer within the request deadline.
-    #[error("worker request timed out")]
-    RequestTimeout,
-    /// The worker did not send its readiness frame in time.
-    #[error("worker startup timed out")]
-    StartupTimeout,
-    /// The caller rejected a response, so the worker's state is untrusted.
-    #[error("worker response violates the protocol")]
-    Protocol,
-}
-
-impl ConnectionError {
-    fn transport(error: io::Error) -> Self {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ) {
-            Self::RequestTimeout
-        } else {
-            Self::Transport(Arc::new(error))
+        if matches!(self.state, State::Open(_)) {
+            self.state = State::Closed(error);
         }
     }
 }
