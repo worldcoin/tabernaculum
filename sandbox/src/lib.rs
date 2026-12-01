@@ -25,8 +25,8 @@ pub use direct::{
 #[cfg(target_os = "linux")]
 pub use jail::{SandboxConfig, WorkerOutput};
 pub use pool::{
-    DEFAULT_READY_FRAME, MAX_POOL_SIZE, POOL_UID_BASE, PoolConfig, PoolError, PoolStatus,
-    RestartPolicy, WorkerId,
+    DEFAULT_READY_FRAME, MAX_OUTPUT_LINE_BYTES, MAX_POOL_SIZE, OutputLine, OutputStream,
+    POOL_UID_BASE, PoolConfig, PoolError, PoolStatus, RestartPolicy, WorkerId,
 };
 #[cfg(target_os = "linux")]
 pub use pool::{Launcher, Lease, Pool};

@@ -621,6 +621,12 @@ pub struct Pool<B: Backend> {
 }
 
 impl<B: Backend> Pool<B> {
+    pub(super) fn backend(&self) -> &B {
+        &self.core.backend
+    }
+}
+
+impl<B: Backend> Pool<B> {
     /// Fills every slot through `backend` concurrently, then starts the supervisor. Must run
     /// inside a tokio runtime with I/O and time enabled.
     pub(super) async fn new(

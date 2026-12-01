@@ -8,12 +8,15 @@ use std::{
 
 use tokio::io::{Interest, unix::AsyncFd};
 
-/// Ancillary space for at least one descriptor, aligned for `cmsghdr`.
+/// Most descriptors one message carries: a worker's IPC socket plus its stdout and stderr.
+pub(crate) const MAX_PASSED_FDS: usize = 3;
+
+/// Ancillary space for [`MAX_PASSED_FDS`] descriptors, aligned for `cmsghdr`.
 #[repr(C, align(8))]
 struct Control([u8; 32]);
 
-/// One end of a `SOCK_SEQPACKET` pair capable of sending and receiving a single file descriptor
-/// alongside each message.
+/// One end of a `SOCK_SEQPACKET` pair capable of sending and receiving up to
+/// [`MAX_PASSED_FDS`] file descriptors alongside each message.
 pub(crate) struct SeqPacket(OwnedFd);
 
 impl SeqPacket {
@@ -54,8 +57,14 @@ impl SeqPacket {
         Ok(())
     }
 
-    /// Sends one message and an optional file descriptor without raising `SIGPIPE`.
-    pub(crate) fn send(&self, bytes: &[u8], pass: Option<BorrowedFd<'_>>) -> io::Result<()> {
+    /// Sends one message and up to [`MAX_PASSED_FDS`] descriptors without raising `SIGPIPE`.
+    pub(crate) fn send(&self, bytes: &[u8], pass: &[BorrowedFd<'_>]) -> io::Result<()> {
+        if pass.len() > MAX_PASSED_FDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many descriptors for one message",
+            ));
+        }
         let mut iov = libc::iovec {
             iov_base: bytes.as_ptr().cast_mut().cast(),
             iov_len: bytes.len(),
@@ -65,9 +74,9 @@ impl SeqPacket {
         let mut message: libc::msghdr = unsafe { mem::zeroed() };
         message.msg_iov = &raw mut iov;
         message.msg_iovlen = 1;
-        if let Some(pass) = pass {
+        if !pass.is_empty() {
             // SAFETY: `control` outlives `message` and is not moved before `sendmsg` returns.
-            unsafe { attach_fd(&mut message, &mut control, pass) };
+            unsafe { attach_fds(&mut message, &mut control, pass) };
         }
         retry_intr(|| {
             // SAFETY: The message points at live buffers for the duration of the call.
@@ -76,10 +85,10 @@ impl SeqPacket {
         Ok(())
     }
 
-    /// Receives one message and at most one close-on-exec file descriptor.
+    /// Receives one message and up to [`MAX_PASSED_FDS`] close-on-exec file descriptors.
     /// Returns `UnexpectedEof` on peer close and `InvalidData` on truncated messages or
-    /// unexpected ancillary descriptors.
-    pub(crate) fn recv(&self, buffer: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+    /// excess descriptors.
+    pub(crate) fn recv(&self, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
         let mut iov = libc::iovec {
             iov_base: buffer.as_mut_ptr().cast(),
             iov_len: buffer.len(),
@@ -96,17 +105,19 @@ impl SeqPacket {
             unsafe { libc::recvmsg(self.0.as_raw_fd(), &raw mut message, libc::MSG_CMSG_CLOEXEC) }
         })?;
         // SAFETY: `message` was populated by `recvmsg` and its descriptors are extracted once.
-        let mut passed = unsafe { extract_fds(&message) };
+        let passed = unsafe { extract_fds(&message) };
         if length == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 || passed.len() > 1 {
+        if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
+            || passed.len() > MAX_PASSED_FDS
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected message size",
             ));
         }
-        Ok((length, passed.pop()))
+        Ok((length, passed))
     }
 }
 
@@ -126,12 +137,12 @@ impl AsyncSeqPacket {
     /// Sends one message without a descriptor.
     pub(crate) async fn send(&self, bytes: &[u8]) -> io::Result<()> {
         self.0
-            .async_io(Interest::WRITABLE, |socket| socket.send(bytes, None))
+            .async_io(Interest::WRITABLE, |socket| socket.send(bytes, &[]))
             .await
     }
 
-    /// Receives one message and at most one descriptor, as [`SeqPacket::recv`].
-    pub(crate) async fn recv(&self, buffer: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+    /// Receives one message and its descriptors, as [`SeqPacket::recv`].
+    pub(crate) async fn recv(&self, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
         self.0
             .async_io(Interest::READABLE, |socket| socket.recv(buffer))
             .await
@@ -169,22 +180,25 @@ fn retry_intr(mut op: impl FnMut() -> libc::ssize_t) -> io::Result<usize> {
 /// Populates `message`'s ancillary header in `control` to pass `pass` via `SCM_RIGHTS`.
 ///
 /// # Safety
-/// `control` must remain alive and unmoved while `message` is passed to `sendmsg`.
-unsafe fn attach_fd(message: &mut libc::msghdr, control: &mut Control, pass: BorrowedFd<'_>) {
-    // SAFETY: The control buffer holds CMSG_SPACE(4) bytes, and CMSG_FIRSTHDR returns its
-    // aligned start; the descriptor is written unaligned into CMSG_DATA.
+/// `control` must remain alive and unmoved while `message` is passed to `sendmsg`, and `pass`
+/// must hold at most [`MAX_PASSED_FDS`] descriptors.
+unsafe fn attach_fds(message: &mut libc::msghdr, control: &mut Control, pass: &[BorrowedFd<'_>]) {
+    let fd_bytes = (pass.len() * mem::size_of::<RawFd>()) as u32;
+    // SAFETY: The control buffer holds CMSG_SPACE(fd_bytes) bytes, and CMSG_FIRSTHDR returns its
+    // aligned start; the descriptors are written unaligned into CMSG_DATA.
     unsafe {
-        let space = libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) as usize;
+        let space = libc::CMSG_SPACE(fd_bytes) as usize;
         assert!(space <= control.0.len(), "control buffer too small");
         message.msg_control = control.0.as_mut_ptr().cast();
         message.msg_controllen = space as _;
         let header = libc::CMSG_FIRSTHDR(ptr::from_ref(message));
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as _;
-        libc::CMSG_DATA(header)
-            .cast::<RawFd>()
-            .write_unaligned(pass.as_raw_fd());
+        (*header).cmsg_len = libc::CMSG_LEN(fd_bytes) as _;
+        let data = libc::CMSG_DATA(header).cast::<RawFd>();
+        for (index, fd) in pass.iter().enumerate() {
+            data.add(index).write_unaligned(fd.as_raw_fd());
+        }
     }
 }
 
@@ -229,14 +243,17 @@ mod tests {
         let (left, right) = SeqPacket::pair().unwrap();
         let (mut writer, reader) = UnixStream::pair().unwrap();
 
-        left.send(b"hello", Some(reader.as_fd())).unwrap();
-        drop(reader);
+        let (_, spare) = UnixStream::pair().unwrap();
+        left.send(b"hello", &[reader.as_fd(), spare.as_fd(), spare.as_fd()])
+            .unwrap();
+        drop((reader, spare));
 
         let mut buf = [0; 16];
         let (len, passed) = right.recv(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"hello");
+        assert_eq!(passed.len(), MAX_PASSED_FDS);
 
-        let mut received = UnixStream::from(passed.expect("passed descriptor"));
+        let mut received = UnixStream::from(passed.into_iter().next().unwrap());
         writer.write_all(b"ping").unwrap();
         let mut data = [0; 4];
         received.read_exact(&mut data).unwrap();
@@ -244,9 +261,19 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_send_too_many_descriptors() {
+        let (left, _right) = SeqPacket::pair().unwrap();
+        let (one, _) = UnixStream::pair().unwrap();
+        let error = left
+            .send(b"x", &[one.as_fd(); MAX_PASSED_FDS + 1])
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn rejects_truncated_messages() {
         let (left, right) = SeqPacket::pair().unwrap();
-        left.send(b"too long", None).unwrap();
+        left.send(b"too long", &[]).unwrap();
 
         let mut buf = [0; 4];
         let error = right.recv(&mut buf).unwrap_err();
