@@ -88,8 +88,8 @@ impl ConnectionConfig {
     }
 }
 
-/// The socket and the result of one exchange, returned by its task.
-type Exchanged = (UnixStream, Result<Vec<u8>, ConnectionError>);
+/// The socket and response returned by a successful exchange task.
+type Exchanged = Result<(UnixStream, Vec<u8>), ConnectionError>;
 
 #[derive(Debug)]
 enum State {
@@ -151,6 +151,7 @@ impl Connection {
     /// connection usable; any I/O or timeout error permanently closes it. Dropping the future
     /// lets the exchange finish in the background; the next call waits for it first.
     pub(crate) async fn exchange(&mut self, request: Vec<u8>) -> Result<Vec<u8>, ConnectionError> {
+        self.poll_in_flight();
         if let State::Closed(error) = &self.state {
             return Err(error.clone());
         }
@@ -213,12 +214,11 @@ impl Connection {
 
     fn finish(&mut self, joined: Result<Exchanged, JoinError>) -> Result<Vec<u8>, ConnectionError> {
         match joined {
-            Ok((stream, Ok(response))) => {
+            Ok(Ok((stream, response))) => {
                 self.state = State::Open(stream);
                 Ok(response)
             }
-            // Dropping the stream closes the socket, as any failed exchange does.
-            Ok((_, Err(error))) => Err(self.closed(error)),
+            Ok(Err(error)) => Err(self.closed(error)),
             // The task panicked or the runtime shut down, taking the socket with it.
             Err(error) => Err(self.closed(io_failure(io::Error::other(error)))),
         }
@@ -252,6 +252,7 @@ impl Drop for Connection {
 }
 
 /// One exchange on a task that owns the socket, so a dropped caller cannot desync it.
+/// Dropping `stream` on failure closes the socket right away rather than waiting for the caller.
 async fn exchange_on(
     mut stream: UnixStream,
     request: Vec<u8>,
@@ -263,12 +264,11 @@ async fn exchange_on(
         transport::read_frame(&mut stream, limit).await
     })
     .await;
-    let result = match exchanged {
-        Ok(Ok(response)) => Ok(response),
+    match exchanged {
+        Ok(Ok(response)) => Ok((stream, response)),
         Ok(Err(error)) => Err(io_failure(error)),
         Err(_) => Err(ConnectionError::RequestTimeout),
-    };
-    (stream, result)
+    }
 }
 
 #[cfg(test)]
@@ -568,6 +568,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failed_leftover_closes_the_socket_immediately() {
+        let (mut connection, mut worker) = opened().await;
+
+        abandon(&mut connection, b"payload").await;
+        assert_eq!(read_request(&mut worker).await, b"payload");
+        // Without polling or dropping `connection`, the worker sees EOF once the timeout fires.
+        let mut byte = [0];
+        assert_eq!(worker.read(&mut byte).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_invalid_request_returns_while_in_flight() {
         let (mut connection, _worker) = opened().await;
 
@@ -578,6 +589,12 @@ mod tests {
             Ok(Err(ConnectionError::InvalidRequest))
         ));
         assert!(matches!(connection.state, State::InFlight(_)));
+        // Once the leftover fails, even an invalid request surfaces that fatal error.
+        sleep(Duration::from_millis(300)).await;
+        assert!(matches!(
+            connection.exchange(Vec::new()).await,
+            Err(ConnectionError::RequestTimeout)
+        ));
     }
 
     #[test]

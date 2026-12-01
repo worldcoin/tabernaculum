@@ -194,6 +194,9 @@ impl DirectWorker {
     ///
     /// # Errors
     /// Returns an error if the pipe cannot be registered with the runtime.
+    ///
+    /// # Panics
+    /// Panics if called outside a tokio runtime with I/O enabled.
     pub fn take_stdout(&mut self) -> io::Result<Option<pipe::Receiver>> {
         self.stdout.take().map(receiver).transpose()
     }
@@ -202,6 +205,9 @@ impl DirectWorker {
     ///
     /// # Errors
     /// Returns an error if the pipe cannot be registered with the runtime.
+    ///
+    /// # Panics
+    /// Panics if called outside a tokio runtime with I/O enabled.
     pub fn take_stderr(&mut self) -> io::Result<Option<pipe::Receiver>> {
         self.stderr.take().map(receiver).transpose()
     }
@@ -259,12 +265,15 @@ pub struct StartingDirectWorker {
 }
 
 impl StartingDirectWorker {
-    /// The worker's stdout in [`crate::WorkerOutput::Capture`] mode, once, like `Child::stdout.take()`.
-    /// Call inside a tokio runtime and keep reading it: a full pipe blocks the worker, and a
-    /// dropped reader fails its writes.
+    /// The worker's stdout in [`crate::WorkerOutput::Capture`] mode, once, like
+    /// `Child::stdout.take()`. Keep reading it: a full pipe blocks the worker, and a dropped
+    /// reader fails its writes.
     ///
     /// # Errors
     /// Returns an error if the pipe cannot be registered with the runtime.
+    ///
+    /// # Panics
+    /// Panics if called outside a tokio runtime with I/O enabled.
     pub fn take_stdout(&mut self) -> io::Result<Option<pipe::Receiver>> {
         self.stdout.take().map(receiver).transpose()
     }
@@ -273,6 +282,9 @@ impl StartingDirectWorker {
     ///
     /// # Errors
     /// Returns an error if the pipe cannot be registered with the runtime.
+    ///
+    /// # Panics
+    /// Panics if called outside a tokio runtime with I/O enabled.
     pub fn take_stderr(&mut self) -> io::Result<Option<pipe::Receiver>> {
         self.stderr.take().map(receiver).transpose()
     }

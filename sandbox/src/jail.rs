@@ -219,7 +219,7 @@ pub(crate) fn launch(
     }
 
     // Minijail::drop only frees the parent's configuration; it neither signals nor waits
-    // for the child, so this owner can move to a blocking worker thread.
+    // for the child, so this owner can move between tasks.
     drop(jail);
     // Close the parent's duplicate so an initialization failure is observed as EOF.
     drop(child);
