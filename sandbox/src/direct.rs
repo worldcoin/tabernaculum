@@ -6,14 +6,16 @@
 use std::{
     fs::File,
     io::{self, PipeReader},
-    os::unix::net::UnixStream,
-    sync::{Arc, Mutex, TryLockError},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    sync::Arc,
 };
+
+use tokio::{net::unix::pipe, sync::Mutex};
 
 use crate::{
     ConnectionConfig, ConnectionError,
     connection::Connection,
-    jail::{JailError, Launched, SandboxConfig, WorkerOutput, launch},
+    jail::{JailError, Launched, SandboxConfig, launch},
 };
 
 /// Reserved exclusively for a direct worker inside the enclave, never the broker.
@@ -59,38 +61,16 @@ pub struct DirectWorker {
     pid: libc::pid_t,
     /// Enclave-owned exit policy; must not unwind or wait for worker cleanup.
     on_fatal: fn(ConnectionError) -> !,
-    /// Read ends in [`WorkerOutput::Capture`] mode, until taken.
+    /// Read ends in [`crate::WorkerOutput::Capture`] mode, until taken.
     stdout: Option<PipeReader>,
     stderr: Option<PipeReader>,
 }
 
 impl DirectWorker {
-    /// Launches an open executable with FD 3 inside the embedded sandbox and returns it with
-    /// its undecoded readiness frame. Call from a single-threaded bootstrap before generating
-    /// keys. `on_fatal` must exit the enclave process immediately, not panic or stop a task.
-    ///
-    /// # Errors
-    /// Returns an error if the sandbox, configuration or launch is invalid, or the worker
-    /// never becomes ready. [`WorkerOutput::Capture`] requires [`DirectWorker::start`], so
-    /// captured output can be drained while the worker initializes.
-    pub fn spawn(
-        binary: &File,
-        sandbox: SandboxConfig<'_>,
-        config: ConnectionConfig,
-        on_fatal: fn(ConnectionError) -> !,
-    ) -> Result<(Self, Vec<u8>), DirectWorkerError> {
-        if sandbox.output == WorkerOutput::Capture {
-            return Err(DirectWorkerError::InvalidSandbox(
-                "captured output requires DirectWorker::start",
-            ));
-        }
-        Self::start(binary, sandbox, config, on_fatal)?.ready()
-    }
-
-    /// Launches like [`DirectWorker::spawn`] but returns before the readiness wait. The caller
-    /// may start threads now, for example to drain captured output, then call
-    /// [`StartingDirectWorker::ready`]. Call from a single-threaded bootstrap before generating
-    /// keys.
+    /// Forks an open executable with FD 3 inside the embedded sandbox. Call from a
+    /// single-threaded bootstrap before starting any runtime or generating keys, then await
+    /// [`StartingDirectWorker::ready`] inside a tokio runtime with I/O enabled. `on_fatal` must
+    /// exit the enclave process immediately, not panic or stop a task.
     ///
     /// # Errors
     /// Returns an error if the sandbox, configuration or launch is invalid.
@@ -118,25 +98,84 @@ impl DirectWorker {
         })
     }
 
-    /// Sends one request and returns the response undecoded. Returns only recoverable errors;
-    /// a fatal failure kills the worker and exits through `on_fatal`.
+    /// Sends one request and returns the response undecoded under a fresh `request_timeout`.
+    /// Returns only recoverable errors; a fatal failure kills the worker and exits through
+    /// `on_fatal`.
+    ///
+    /// # Cancel safety
+    /// Dropping this future discards its response. The exchange still finishes in the
+    /// background, bounded by `request_timeout`, and the worker stays usable. The next call
+    /// first waits for it, then gets its own full `request_timeout`. If the dropped exchange
+    /// fails, the next `exchange`, [`DirectWorker::idle`] or [`DirectWorker::check_alive`]
+    /// reports that failure through `on_fatal`.
     ///
     /// # Errors
     /// Returns [`ConnectionError::InvalidRequest`] for an empty or oversized request.
     #[tracing::instrument(skip_all, fields(dependency = "worker", pid = self.pid))]
-    pub fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, ConnectionError> {
+    pub async fn exchange(&mut self, request: Vec<u8>) -> Result<Vec<u8>, ConnectionError> {
         self.check_alive();
-        match self.connection.exchange(request) {
+        match self.connection.exchange(request).await {
             Ok(response) => Ok(response),
             Err(error) => {
                 if let Some(fatal) = self.connection.failure().cloned() {
-                    tracing::error!(dependency = "worker", pid = self.pid, error = %fatal, "worker exchange failed");
-                    kill(self.pid);
-                    (self.on_fatal)(fatal);
+                    self.terminate(fatal, "worker exchange failed");
                 }
                 Err(error)
             }
         }
+    }
+
+    /// Waits until no dropped exchange owns the worker; a failed one exits through `on_fatal`.
+    ///
+    /// # Cancel safety
+    /// Dropping this future is safe: the leftover exchange keeps running, and the next call
+    /// waits again.
+    ///
+    /// # Example
+    /// Send only when the worker can still finish before `deadline`, so a timed-out caller
+    /// never leaves new work behind for the next one:
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # use tokio::{sync::Mutex, time::{sleep_until, timeout_at, Instant}};
+    /// # use tabernaculum::DirectWorker;
+    /// # enum Error { Busy, Timeout, Request }
+    /// /// How long the worker needs for one request; the caller's estimate.
+    /// const MIN_SERVICE_TIME: Duration = Duration::from_secs(1);
+    ///
+    /// async fn run(
+    ///     worker: &Mutex<DirectWorker>,
+    ///     request: Vec<u8>,
+    ///     deadline: Instant,
+    /// ) -> Result<Vec<u8>, Error> {
+    ///     let send_deadline = deadline.checked_sub(MIN_SERVICE_TIME).ok_or(Error::Busy)?;
+    ///     let mut worker = tokio::select! {
+    ///         // Checked first, so a free worker never lets a late caller through.
+    ///         biased;
+    ///         () = sleep_until(send_deadline) => return Err(Error::Busy),
+    ///         worker = async {
+    ///             let mut worker = worker.lock().await;
+    ///             worker.idle().await;
+    ///             worker
+    ///         } => worker,
+    ///     };
+    ///     timeout_at(deadline, worker.exchange(request))
+    ///         .await
+    ///         .map_err(|_| Error::Timeout)?
+    ///         .map_err(|_| Error::Request)
+    /// }
+    /// ```
+    pub async fn idle(&mut self) {
+        self.check_alive();
+        if let Err(fatal) = self.connection.idle().await {
+            self.terminate(fatal, "worker exchange failed");
+        }
+    }
+
+    /// Kills the worker and exits through `on_fatal`.
+    fn terminate(&self, fatal: ConnectionError, message: &'static str) -> ! {
+        tracing::error!(dependency = "worker", pid = self.pid, error = %fatal, "{message}");
+        kill(self.pid);
+        (self.on_fatal)(fatal)
     }
 
     /// Ends the worker after the caller rejects one of its responses.
@@ -151,18 +190,29 @@ impl DirectWorker {
         (self.on_fatal)(ConnectionError::Protocol)
     }
 
-    /// The worker's stdout in [`WorkerOutput::Capture`] mode, if not taken before readiness.
-    pub fn take_stdout(&mut self) -> Option<PipeReader> {
-        self.stdout.take()
+    /// The worker's stdout in [`crate::WorkerOutput::Capture`] mode, if not taken before readiness.
+    ///
+    /// # Errors
+    /// Returns an error if the pipe cannot be registered with the runtime.
+    pub fn take_stdout(&mut self) -> io::Result<Option<pipe::Receiver>> {
+        self.stdout.take().map(receiver).transpose()
     }
 
-    /// The worker's stderr in [`WorkerOutput::Capture`] mode, if not taken before readiness.
-    pub fn take_stderr(&mut self) -> Option<PipeReader> {
-        self.stderr.take()
+    /// The worker's stderr in [`crate::WorkerOutput::Capture`] mode, if not taken before readiness.
+    ///
+    /// # Errors
+    /// Returns an error if the pipe cannot be registered with the runtime.
+    pub fn take_stderr(&mut self) -> io::Result<Option<pipe::Receiver>> {
+        self.stderr.take().map(receiver).transpose()
     }
 
-    /// Detects idle exits without reaping, signalling a healthy worker, or sending IPC.
-    pub fn check_alive(&self) {
+    /// Detects idle exits and failed dropped exchanges without reaping, signalling a healthy
+    /// worker, sending IPC or waiting.
+    pub fn check_alive(&mut self) {
+        self.connection.poll_in_flight();
+        if let Some(fatal) = self.connection.failure().cloned() {
+            self.terminate(fatal, "worker failed");
+        }
         // SAFETY: Zero initializes siginfo_t, and waitid writes only this owned buffer.
         // WNOWAIT preserves the child PID so Drop can never signal a reused process ID.
         let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -183,9 +233,10 @@ impl DirectWorker {
         };
 
         if let Some(error) = error {
-            tracing::error!(dependency = "worker", pid = self.pid, %error, "worker liveness check failed");
-            kill(self.pid);
-            (self.on_fatal)(ConnectionError::Transport(Arc::new(error)));
+            self.terminate(
+                ConnectionError::Transport(Arc::new(error)),
+                "worker liveness check failed",
+            );
         }
     }
 }
@@ -208,22 +259,31 @@ pub struct StartingDirectWorker {
 }
 
 impl StartingDirectWorker {
-    /// The worker's stdout in [`WorkerOutput::Capture`] mode, once, like `Child::stdout.take()`.
-    /// Keep reading it: a full pipe blocks the worker, and a dropped reader fails its writes.
-    pub fn take_stdout(&mut self) -> Option<PipeReader> {
-        self.stdout.take()
+    /// The worker's stdout in [`crate::WorkerOutput::Capture`] mode, once, like `Child::stdout.take()`.
+    /// Call inside a tokio runtime and keep reading it: a full pipe blocks the worker, and a
+    /// dropped reader fails its writes.
+    ///
+    /// # Errors
+    /// Returns an error if the pipe cannot be registered with the runtime.
+    pub fn take_stdout(&mut self) -> io::Result<Option<pipe::Receiver>> {
+        self.stdout.take().map(receiver).transpose()
     }
 
-    /// The worker's stderr in [`WorkerOutput::Capture`] mode, once; drain it like stdout.
-    pub fn take_stderr(&mut self) -> Option<PipeReader> {
-        self.stderr.take()
+    /// The worker's stderr in [`crate::WorkerOutput::Capture`] mode, once; drain it like stdout.
+    ///
+    /// # Errors
+    /// Returns an error if the pipe cannot be registered with the runtime.
+    pub fn take_stderr(&mut self) -> io::Result<Option<pipe::Receiver>> {
+        self.stderr.take().map(receiver).transpose()
     }
 
     /// Waits for the readiness frame and returns the running worker with it undecoded.
+    /// Must run inside a tokio runtime with I/O enabled.
     ///
     /// # Errors
-    /// Returns an error if the worker never becomes ready; the worker is then killed.
-    pub fn ready(self) -> Result<(DirectWorker, Vec<u8>), DirectWorkerError> {
+    /// Returns an error if the worker never becomes ready; the worker is then killed, also when
+    /// this future is dropped.
+    pub async fn ready(self) -> Result<(DirectWorker, Vec<u8>), DirectWorkerError> {
         let Self {
             worker,
             rpc,
@@ -232,8 +292,8 @@ impl StartingDirectWorker {
             stdout,
             stderr,
         } = self;
-        // On failure `worker` drops here and kills the worker.
-        let (connection, ready) = Connection::open(rpc, config)?;
+        // On failure or cancellation `worker` drops and kills the worker.
+        let (connection, ready) = Connection::open(rpc, config).await?;
         Ok((
             DirectWorker {
                 connection,
@@ -267,14 +327,16 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// Checks liveness unless a request holds the lock; that request's exchange reports a dead
-/// worker itself. A lock poisoned by a panicked request is still checked.
+/// Checks liveness unless a request holds the lock; that request reports a dead worker itself.
 pub fn check_alive_if_idle(worker: &Mutex<DirectWorker>) {
-    match worker.try_lock() {
-        Ok(worker) => worker.check_alive(),
-        Err(TryLockError::Poisoned(worker)) => worker.into_inner().check_alive(),
-        Err(TryLockError::WouldBlock) => {}
+    if let Ok(mut worker) = worker.try_lock() {
+        worker.check_alive();
     }
+}
+
+/// Wraps a captured read end for async reads. Panics outside a runtime with I/O enabled.
+fn receiver(reader: PipeReader) -> io::Result<pipe::Receiver> {
+    pipe::Receiver::from_owned_fd(OwnedFd::from(reader))
 }
 
 /// Requests namespace termination without waiting; guest teardown owns final cleanup.

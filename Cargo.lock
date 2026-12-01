@@ -685,6 +685,7 @@ dependencies = [
  "tabernaculum-bundle",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 

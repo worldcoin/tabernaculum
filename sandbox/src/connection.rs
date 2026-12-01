@@ -4,10 +4,17 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::{
+    future::Future,
     io,
-    os::unix::net::UnixStream,
+    pin::Pin,
     sync::Arc,
-    time::{Duration, Instant},
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+use tokio::{
+    net::UnixStream,
+    task::{JoinError, JoinHandle},
 };
 
 use crate::transport;
@@ -33,19 +40,6 @@ pub enum ConnectionError {
     /// The caller rejected a response, so the worker's state is untrusted.
     #[error("worker response violates the protocol")]
     Protocol,
-}
-
-impl ConnectionError {
-    fn from_io(error: io::Error, on_timeout: Self) -> Self {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ) {
-            on_timeout
-        } else {
-            Self::Transport(Arc::new(error))
-        }
-    }
 }
 
 /// Enclave-owned limits, sized by the caller for its operation.
@@ -94,35 +88,45 @@ impl ConnectionConfig {
     }
 }
 
+/// The socket and the result of one exchange, returned by its task.
+type Exchanged = (UnixStream, Result<Vec<u8>, ConnectionError>);
+
 #[derive(Debug)]
 enum State {
     Open(UnixStream),
+    /// An exchange's task owns the socket; it may belong to a caller that stopped waiting.
+    InFlight(JoinHandle<Exchanged>),
     Closed(ConnectionError),
 }
 
-/// One exclusive synchronous connection. A failure permanently closes it.
+/// One exclusive connection. A failure permanently closes it.
 #[derive(Debug)]
 pub(crate) struct Connection {
     state: State,
     config: ConnectionConfig,
 }
 
+fn io_failure(error: io::Error) -> ConnectionError {
+    ConnectionError::Transport(Arc::new(error))
+}
+
 impl Connection {
-    /// Waits for the worker's readiness frame and returns it undecoded.
-    pub(crate) fn open(
-        mut stream: UnixStream,
+    /// Waits for the worker's readiness frame and returns it undecoded. Panics outside a tokio
+    /// runtime with I/O enabled.
+    pub(crate) async fn open(
+        stream: std::os::unix::net::UnixStream,
         config: ConnectionConfig,
     ) -> Result<(Self, Vec<u8>), ConnectionError> {
         config.validate()?;
-        stream
-            .set_nonblocking(false)
-            .map_err(|error| ConnectionError::Transport(Arc::new(error)))?;
-        let ready = transport::read_frame(
-            &mut stream,
-            config.max_ready_bytes,
-            Instant::now() + config.startup_timeout,
+        stream.set_nonblocking(true).map_err(io_failure)?;
+        let mut stream = UnixStream::from_std(stream).map_err(io_failure)?;
+        let ready = tokio::time::timeout(
+            config.startup_timeout,
+            transport::read_frame(&mut stream, config.max_ready_bytes),
         )
-        .map_err(|error| ConnectionError::from_io(error, ConnectionError::StartupTimeout))?;
+        .await
+        .map_err(|_| ConnectionError::StartupTimeout)?
+        .map_err(io_failure)?;
 
         Ok((
             Self {
@@ -133,53 +137,146 @@ impl Connection {
         ))
     }
 
-    /// The first fatal error that closed this connection, if any.
+    /// The first fatal error that closed this connection, if any; an in-flight exchange has none
+    /// until it finishes.
     pub(crate) fn failure(&self) -> Option<&ConnectionError> {
         match &self.state {
-            State::Open(_) => None,
+            State::Open(_) | State::InFlight(_) => None,
             State::Closed(error) => Some(error),
         }
     }
 
-    /// Sends one request and reads one response under a single deadline.
+    /// Sends one request and reads one response under a fresh `request_timeout`.
     /// An empty or oversized request is rejected before touching the socket and leaves the
-    /// connection usable; any I/O or timeout error permanently closes it.
-    pub(crate) fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, ConnectionError> {
-        let stream = match &mut self.state {
-            State::Open(stream) => stream,
-            State::Closed(error) => return Err(error.clone()),
-        };
-        // Reject bad input before writing anything so the stream stays in sync and reusable.
+    /// connection usable; any I/O or timeout error permanently closes it. Dropping the future
+    /// lets the exchange finish in the background; the next call waits for it first.
+    pub(crate) async fn exchange(&mut self, request: Vec<u8>) -> Result<Vec<u8>, ConnectionError> {
+        if let State::Closed(error) = &self.state {
+            return Err(error.clone());
+        }
+        // Rejected before waiting or writing, so the stream stays in sync and reusable.
         if request.is_empty() || request.len() > self.config.max_request_bytes {
             return Err(ConnectionError::InvalidRequest);
         }
+        self.idle().await?;
+        // The placeholder is overwritten before the next await, so nothing observes it.
+        let State::Open(stream) = std::mem::replace(
+            &mut self.state,
+            State::Closed(ConnectionError::RequestTimeout),
+        ) else {
+            unreachable!("idle leaves the connection open or returns its failure");
+        };
+        let task = exchange_on(
+            stream,
+            request,
+            self.config.request_timeout,
+            self.config.max_response_bytes,
+        );
+        self.state = State::InFlight(tokio::spawn(task));
+        self.settle().await
+    }
 
-        let deadline = Instant::now() + self.config.request_timeout;
-        match transport::write_frame(stream, request, deadline)
-            .and_then(|()| transport::read_frame(stream, self.config.max_response_bytes, deadline))
-        {
-            Ok(response) => Ok(response),
-            Err(io_error) => {
-                // Any wire or timeout error may leave framing out of sync, so drop the socket
-                // and record the failure for subsequent calls.
-                let error = ConnectionError::from_io(io_error, ConnectionError::RequestTimeout);
-                self.close(error.clone());
-                Err(error)
-            }
+    /// Waits for a dropped exchange to finish and discards its response; cancel-safe.
+    pub(crate) async fn idle(&mut self) -> Result<(), ConnectionError> {
+        if matches!(self.state, State::InFlight(_)) {
+            self.settle().await?;
+        }
+        match &self.state {
+            State::Closed(error) => Err(error.clone()),
+            _ => Ok(()),
         }
     }
 
-    /// Closes the connection for good, keeping the first failure.
+    /// Awaits the in-flight task in place, so a cancelled wait leaves it for the next caller.
+    async fn settle(&mut self) -> Result<Vec<u8>, ConnectionError> {
+        let State::InFlight(task) = &mut self.state else {
+            unreachable!("settle runs only while in flight");
+        };
+        let joined = task.await;
+        self.finish(joined)
+    }
+
+    /// Reclaims a finished exchange without waiting, recording its failure if it had one.
+    pub(crate) fn poll_in_flight(&mut self) {
+        let State::InFlight(task) = &mut self.state else {
+            return;
+        };
+        if !task.is_finished() {
+            return;
+        }
+        let mut context = Context::from_waker(Waker::noop());
+        if let Poll::Ready(joined) = Pin::new(task).poll(&mut context) {
+            // The response belongs to a caller that stopped waiting; only the outcome counts.
+            let _ = self.finish(joined);
+        }
+    }
+
+    fn finish(&mut self, joined: Result<Exchanged, JoinError>) -> Result<Vec<u8>, ConnectionError> {
+        match joined {
+            Ok((stream, Ok(response))) => {
+                self.state = State::Open(stream);
+                Ok(response)
+            }
+            // Dropping the stream closes the socket, as any failed exchange does.
+            Ok((_, Err(error))) => Err(self.closed(error)),
+            // The task panicked or the runtime shut down, taking the socket with it.
+            Err(error) => Err(self.closed(io_failure(io::Error::other(error)))),
+        }
+    }
+
+    fn closed(&mut self, error: ConnectionError) -> ConnectionError {
+        self.close(error.clone());
+        error
+    }
+
+    /// Closes the connection for good, keeping the first failure and ending any in-flight task.
     pub(crate) fn close(&mut self, error: ConnectionError) {
-        if matches!(self.state, State::Open(_)) {
-            self.state = State::Closed(error);
+        match &self.state {
+            State::Closed(_) => {}
+            State::InFlight(task) => {
+                task.abort();
+                self.state = State::Closed(error);
+            }
+            State::Open(_) => self.state = State::Closed(error),
         }
     }
 }
 
+impl Drop for Connection {
+    /// A dropped connection ends its exchange too, instead of leaving it until the timeout.
+    fn drop(&mut self) {
+        if let State::InFlight(task) = &self.state {
+            task.abort();
+        }
+    }
+}
+
+/// One exchange on a task that owns the socket, so a dropped caller cannot desync it.
+async fn exchange_on(
+    mut stream: UnixStream,
+    request: Vec<u8>,
+    timeout: Duration,
+    limit: usize,
+) -> Exchanged {
+    let exchanged = tokio::time::timeout(timeout, async {
+        transport::write_frame(&mut stream, &request).await?;
+        transport::read_frame(&mut stream, limit).await
+    })
+    .await;
+    let result = match exchanged {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(error)) => Err(io_failure(error)),
+        Err(_) => Err(ConnectionError::RequestTimeout),
+    };
+    (stream, result)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::{sleep, timeout},
+    };
 
     use super::*;
 
@@ -200,113 +297,287 @@ mod tests {
     }
 
     /// Reads one framed request from the worker side of the pair.
-    fn read_request(worker: &mut UnixStream) -> Vec<u8> {
+    async fn read_request(worker: &mut UnixStream) -> Vec<u8> {
         let mut length = [0; 4];
-        worker.read_exact(&mut length).unwrap();
+        worker.read_exact(&mut length).await.unwrap();
         let mut body = vec![0; u32::from_be_bytes(length) as usize];
-        worker.read_exact(&mut body).unwrap();
+        worker.read_exact(&mut body).await.unwrap();
         body
     }
 
-    fn opened() -> (Connection, UnixStream) {
-        let (enclave, mut worker) = UnixStream::pair().unwrap();
-        worker.write_all(&frame(b"ready")).unwrap();
-        let (connection, ready) = Connection::open(enclave, config()).unwrap();
+    /// Answers each of `count` requests with itself after `delay`.
+    fn echo(mut worker: UnixStream, count: usize, delay: Duration) -> JoinHandle<UnixStream> {
+        tokio::spawn(async move {
+            for _ in 0..count {
+                let request = read_request(&mut worker).await;
+                sleep(delay).await;
+                worker.write_all(&frame(&request)).await.unwrap();
+            }
+            worker
+        })
+    }
+
+    async fn pair() -> (std::os::unix::net::UnixStream, UnixStream) {
+        let (enclave, worker) = UnixStream::pair().unwrap();
+        (enclave.into_std().unwrap(), worker)
+    }
+
+    async fn opened_with(config: ConnectionConfig) -> (Connection, UnixStream) {
+        let (enclave, mut worker) = pair().await;
+        worker.write_all(&frame(b"ready")).await.unwrap();
+        let (connection, ready) = Connection::open(enclave, config).await.unwrap();
         assert_eq!(ready, b"ready");
         (connection, worker)
     }
 
-    #[test]
-    fn exchanges_opaque_frames() {
-        let (mut connection, mut worker) = opened();
-        let echo = std::thread::spawn(move || {
-            let request = read_request(&mut worker);
-            worker.write_all(&frame(&request)).unwrap();
-            worker
-        });
+    async fn opened() -> (Connection, UnixStream) {
+        opened_with(config()).await
+    }
 
-        assert_eq!(connection.exchange(b"payload").unwrap(), b"payload");
-        drop(echo.join().unwrap());
+    /// Starts an exchange and gives up on it after 10 ms, leaving it in flight.
+    async fn abandon(connection: &mut Connection, request: &[u8]) {
+        let cancelled = timeout(
+            Duration::from_millis(10),
+            connection.exchange(request.to_vec()),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the exchange finished before it was cancelled"
+        );
+        assert!(matches!(connection.state, State::InFlight(_)));
+    }
+
+    #[tokio::test]
+    async fn exchanges_opaque_frames() {
+        let (mut connection, worker) = opened().await;
+        let echo = echo(worker, 1, Duration::ZERO);
+
+        assert_eq!(
+            connection.exchange(b"payload".to_vec()).await.unwrap(),
+            b"payload"
+        );
+        drop(echo.await.unwrap());
         assert!(connection.failure().is_none());
     }
 
-    #[test]
-    fn invalid_requests_are_rejected_without_closing() {
-        let (mut connection, _worker) = opened();
+    #[tokio::test]
+    async fn invalid_requests_are_rejected_without_closing() {
+        let (mut connection, _worker) = opened().await;
 
         assert!(matches!(
-            connection.exchange(&[]),
+            connection.exchange(Vec::new()).await,
             Err(ConnectionError::InvalidRequest)
         ));
         assert!(matches!(
-            connection.exchange(&[0; 65]),
+            connection.exchange(vec![0; 65]).await,
             Err(ConnectionError::InvalidRequest)
         ));
         assert!(connection.failure().is_none());
     }
 
-    #[test]
-    fn a_silent_worker_times_out_and_closes_the_connection() {
-        let (mut connection, _worker) = opened();
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_worker_times_out_and_closes_the_connection() {
+        let (mut connection, _worker) = opened().await;
 
         assert!(matches!(
-            connection.exchange(b"payload"),
+            connection.exchange(b"payload".to_vec()).await,
             Err(ConnectionError::RequestTimeout)
         ));
         assert!(matches!(
-            connection.exchange(b"payload"),
+            connection.exchange(b"payload".to_vec()).await,
             Err(ConnectionError::RequestTimeout)
         ));
     }
 
-    #[test]
-    fn an_oversized_response_is_refused_before_allocation() {
-        let (mut connection, mut worker) = opened();
-        let reply = std::thread::spawn(move || {
-            read_request(&mut worker);
-            worker.write_all(&65_u32.to_be_bytes()).unwrap();
+    #[tokio::test]
+    async fn an_oversized_response_is_refused_before_allocation() {
+        let (mut connection, mut worker) = opened().await;
+        let reply = tokio::spawn(async move {
+            read_request(&mut worker).await;
+            worker.write_all(&65_u32.to_be_bytes()).await.unwrap();
             worker
         });
 
         assert!(matches!(
-            connection.exchange(b"payload"),
+            connection.exchange(b"payload".to_vec()).await,
             Err(ConnectionError::Transport(_))
         ));
-        drop(reply.join().unwrap());
+        drop(reply.await.unwrap());
         assert!(connection.failure().is_some());
     }
 
-    #[test]
-    fn a_missing_readiness_frame_is_a_startup_timeout() {
-        let (enclave, _worker) = UnixStream::pair().unwrap();
+    #[tokio::test]
+    async fn a_truncated_frame_is_a_transport_error() {
+        let (mut connection, mut worker) = opened().await;
+        let reply = tokio::spawn(async move {
+            read_request(&mut worker).await;
+            worker.write_all(&[0, 0]).await.unwrap();
+        });
 
         assert!(matches!(
-            Connection::open(enclave, config()),
+            connection.exchange(b"payload".to_vec()).await,
+            Err(ConnectionError::Transport(_))
+        ));
+        reply.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_readiness_frame_is_a_startup_timeout() {
+        let (enclave, _worker) = pair().await;
+
+        assert!(matches!(
+            Connection::open(enclave, config()).await,
             Err(ConnectionError::StartupTimeout)
         ));
     }
 
-    #[test]
-    fn an_oversized_readiness_frame_is_refused() {
-        let (enclave, mut worker) = UnixStream::pair().unwrap();
-        worker.write_all(&frame(&[0; 17])).unwrap();
+    #[tokio::test]
+    async fn an_oversized_readiness_frame_is_refused() {
+        let (enclave, mut worker) = pair().await;
+        worker.write_all(&frame(&[0; 17])).await.unwrap();
 
         assert!(matches!(
-            Connection::open(enclave, config()),
+            Connection::open(enclave, config()).await,
             Err(ConnectionError::Transport(_))
         ));
     }
 
-    #[test]
-    fn a_closed_connection_keeps_its_first_failure() {
-        let (mut connection, _worker) = opened();
+    #[tokio::test]
+    async fn a_closed_connection_keeps_its_first_failure() {
+        let (mut connection, _worker) = opened().await;
         connection.close(ConnectionError::Protocol);
         connection.close(ConnectionError::RequestTimeout);
 
         assert!(matches!(
-            connection.exchange(b"payload"),
+            connection.exchange(b"payload".to_vec()).await,
             Err(ConnectionError::Protocol)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_exchange_finishes_in_the_background() {
+        let (mut connection, worker) = opened().await;
+        let echo = echo(worker, 2, Duration::from_millis(50));
+
+        abandon(&mut connection, b"first").await;
+        assert!(connection.failure().is_none());
+        // The stale response to "first" is discarded, never returned here.
+        assert_eq!(
+            connection.exchange(b"second".to_vec()).await.unwrap(),
+            b"second"
+        );
+        drop(echo.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_wait_keeps_the_leftover_exchange() {
+        let (mut connection, worker) = opened().await;
+        // Only "first" and "third" reach the worker: "second" is cancelled before it is sent.
+        let echo = echo(worker, 2, Duration::from_millis(100));
+
+        abandon(&mut connection, b"first").await;
+        abandon(&mut connection, b"second").await;
+        assert_eq!(
+            connection.exchange(b"third".to_vec()).await.unwrap(),
+            b"third"
+        );
+        drop(echo.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_exchange_gets_its_own_timeout() {
+        let (mut connection, worker) = opened().await;
+        // Both answers take 150 ms of the 200 ms budget: together they exceed one budget.
+        let echo = echo(worker, 2, Duration::from_millis(150));
+
+        abandon(&mut connection, b"first").await;
+        assert_eq!(
+            connection.exchange(b"second".to_vec()).await.unwrap(),
+            b"second"
+        );
+        drop(echo.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_leftover_is_seen_by_poll_in_flight() {
+        let (mut connection, _worker) = opened().await;
+
+        abandon(&mut connection, b"payload").await;
+        connection.poll_in_flight();
+        assert!(
+            connection.failure().is_none(),
+            "the leftover is still running"
+        );
+        sleep(Duration::from_millis(300)).await;
+        connection.poll_in_flight();
+        assert!(matches!(
+            connection.failure(),
+            Some(ConnectionError::RequestTimeout)
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_connection_aborts_its_exchange() {
+        let (mut connection, mut worker) = opened().await;
+
+        abandon(&mut connection, b"payload").await;
+        assert_eq!(read_request(&mut worker).await, b"payload");
+        drop(connection);
+        let mut byte = [0];
+        assert_eq!(worker.read(&mut byte).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_waits_for_a_cancelled_exchange() {
+        let (mut connection, worker) = opened().await;
+        let echo = echo(worker, 1, Duration::from_millis(50));
+
+        abandon(&mut connection, b"payload").await;
+        connection.idle().await.unwrap();
+        assert!(matches!(connection.state, State::Open(_)));
+        drop(echo.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_idle_keeps_the_leftover_exchange() {
+        let (mut connection, worker) = opened().await;
+        let echo = echo(worker, 1, Duration::from_millis(100));
+
+        abandon(&mut connection, b"payload").await;
+        assert!(
+            timeout(Duration::from_millis(10), connection.idle())
+                .await
+                .is_err()
+        );
+        assert!(matches!(connection.state, State::InFlight(_)));
+        connection.idle().await.unwrap();
+        assert!(matches!(connection.state, State::Open(_)));
+        drop(echo.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reports_a_failed_leftover() {
+        let (mut connection, _worker) = opened().await;
+
+        abandon(&mut connection, b"payload").await;
+        assert!(matches!(
+            connection.idle().await,
+            Err(ConnectionError::RequestTimeout)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_invalid_request_returns_while_in_flight() {
+        let (mut connection, _worker) = opened().await;
+
+        abandon(&mut connection, b"payload").await;
+        // A zero timeout still polls once, so this only passes if nothing waits.
+        assert!(matches!(
+            timeout(Duration::ZERO, connection.exchange(Vec::new())).await,
+            Ok(Err(ConnectionError::InvalidRequest))
+        ));
+        assert!(matches!(connection.state, State::InFlight(_)));
     }
 
     #[test]

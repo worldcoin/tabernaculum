@@ -64,6 +64,26 @@ verify the archive, inspect the executable, launch the enclave, sideload the wor
 monitor Nitro state, and clean up on failure or shutdown. These modules remain private to the
 binary. Custom images must copy their own provisioner executable and override `ENTRYPOINT`.
 
+## Worker lifecycle
+
+Minijail can only fork from a single-threaded process, so the worker starts in two steps.
+`DirectWorker::start` forks it before any runtime exists; `ready` and `exchange` then run inside tokio:
+
+```rust
+let starting = DirectWorker::start(&binary, sandbox, config, failed)?;
+tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
+    let (mut worker, ready) = starting.ready().await?;
+    let response = worker.exchange(request).await?;
+    // ...
+})
+```
+
+`exchange` is cancel-safe: a caller may wrap it in a timeout. A dropped exchange finishes in the
+background and its response is discarded; the next call waits for it, then gets its own full
+`request_timeout`. To avoid starting work no caller will wait for, wait for the worker with
+`DirectWorker::idle` and send only while enough of the deadline remains. The rustdoc of `DirectWorker::idle`
+shows the full pattern.
+
 ## Worker output
 
 Worker stdout and stderr are `/dev/null` by default. Like `std::process::Stdio`, an enclave can
@@ -74,26 +94,29 @@ when its boot attestation has zeroed PCRs:
 ```rust
 // Worker bytes go straight to the enclave's own stdout/stderr, the Nitro console.
 let output = if debug_enclave { WorkerOutput::Inherit } else { WorkerOutput::Discard };
-let (mut worker, ready) = DirectWorker::spawn(&binary, SandboxConfig { output, ..sandbox }, config, failed)?;
+let starting = DirectWorker::start(&binary, SandboxConfig { output, ..sandbox }, config, failed)?;
 ```
 
-`WorkerOutput::Capture` requires `DirectWorker::start`, which forks the worker and returns before the
-readiness wait, so the caller can drain output while the worker initializes. The handles are
-`std::io::PipeReader`s that reach EOF when the worker exits; consume them like `ChildStdout`:
+With `WorkerOutput::Capture`, take the pipes inside the runtime and drain them before awaiting
+readiness. They are async `tokio::net::unix::pipe::Receiver`s that reach EOF when the worker exits:
 
 ```rust
 let mut starting = DirectWorker::start(&binary, SandboxConfig { output: WorkerOutput::Capture, ..sandbox }, config, failed)?;
-let stderr = starting.take_stderr().expect("capture mode");
-std::thread::spawn(move || {
-    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-        tracing::info!(target: "worker", "{line}");
-    }
-});
-let (worker, ready) = starting.ready()?;
+runtime.block_on(async move {
+    let stderr = starting.take_stderr()?.expect("capture mode");
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            tracing::info!(target: "worker", "{line}");
+        }
+    });
+    let (worker, ready) = starting.ready().await?;
+    // ...
+})
 ```
 
 As with `Stdio::piped`, an undrained pipe blocks the worker once full, and dropping a reader makes
-the worker's writes fail. `DirectWorker::spawn` rejects `Capture`.
+the worker's writes fail.
 
 ## Bootstrap format compatibility
 

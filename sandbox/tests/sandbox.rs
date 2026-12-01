@@ -90,6 +90,52 @@ fn fatal(error: ConnectionError) -> ! {
 }
 
 #[cfg(target_os = "linux")]
+/// A current-thread runtime starts no threads, so workers can still be forked while it exists.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("broker runtime")
+}
+
+#[cfg(target_os = "linux")]
+/// Forks outside the runtime and waits for readiness inside it.
+fn spawn(
+    runtime: &tokio::runtime::Runtime,
+    binary: &File,
+    sandbox: SandboxConfig<'_>,
+    config: ConnectionConfig,
+) -> Result<(DirectWorker, Vec<u8>), DirectWorkerError> {
+    let starting = DirectWorker::start(binary, sandbox, config, fatal)?;
+    runtime.block_on(starting.ready())
+}
+
+#[cfg(target_os = "linux")]
+/// The worker's PID; each broker parents exactly one.
+fn worker_pid() -> i32 {
+    let [pid] = children(unsafe { libc::getpid() })[..] else {
+        panic!("the broker must parent exactly one worker");
+    };
+    pid
+}
+
+#[cfg(target_os = "linux")]
+/// True once `pid` exited, without reaping it.
+fn exited(pid: i32) -> bool {
+    // SAFETY: Zero initializes siginfo_t, and waitid writes only this owned buffer.
+    let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut status,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    result == 0 && unsafe { status.si_pid() } != 0
+}
+
+#[cfg(target_os = "linux")]
 fn children(pid: i32) -> Vec<i32> {
     std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
         .unwrap()
@@ -106,46 +152,41 @@ fn capture_broker(
     root: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let capture = || sandbox_for("capture-output", root);
+    let runtime = runtime();
     match case {
         "capture-output" => {
             let mut starting = DirectWorker::start(binary, capture(), config(), fatal)?;
-            let readers = [starting.take_stdout(), starting.take_stderr()].map(|pipe| {
-                let mut pipe = pipe.expect("captured stream");
-                std::thread::spawn(move || {
-                    let mut bytes = Vec::new();
-                    std::io::Read::read_to_end(&mut pipe, &mut bytes).map(|_| bytes)
-                })
-            });
-            assert!(starting.take_stdout().is_none() && starting.take_stderr().is_none());
-            // The worker writes 2 MiB before readiness; this only returns because it was drained.
-            let (mut worker, ready) = starting.ready()?;
-            assert_eq!(ready, b"ready");
-            assert!(worker.take_stdout().is_none() && worker.take_stderr().is_none());
-            assert_eq!(worker.exchange(&request(230))?, request(230));
-            // Killing the worker closes its write ends, so both readers reach EOF.
-            drop(worker);
-            let [stdout, stderr] = readers.map(|reader| reader.join().unwrap().unwrap());
-            assert_eq!(
-                (stdout, stderr),
-                expected_output(),
-                "captured bytes must be unchanged"
-            );
-        }
-        "capture-requires-start" => {
-            assert!(matches!(
-                DirectWorker::spawn(binary, capture(), config(), fatal),
-                Err(DirectWorkerError::InvalidSandbox(_))
-            ));
-            assert!(
-                children(unsafe { libc::getpid() }).is_empty(),
-                "spawn must reject capture before forking"
-            );
+            runtime.block_on(async {
+                let readers = [starting.take_stdout()?, starting.take_stderr()?].map(|pipe| {
+                    let mut pipe = pipe.expect("captured stream");
+                    tokio::spawn(async move {
+                        let mut bytes = Vec::new();
+                        tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut bytes)
+                            .await
+                            .map(|_| bytes)
+                    })
+                });
+                assert!(starting.take_stdout()?.is_none() && starting.take_stderr()?.is_none());
+                // The worker writes 2 MiB before readiness; this only returns because it was drained.
+                let (mut worker, ready) = starting.ready().await?;
+                assert_eq!(ready, b"ready");
+                assert!(worker.take_stdout()?.is_none() && worker.take_stderr()?.is_none());
+                assert_eq!(worker.exchange(request(230)).await?, request(230));
+                // Killing the worker closes its write ends, so both readers reach EOF.
+                drop(worker);
+                let [stdout, stderr] = readers;
+                let output = (stdout.await??, stderr.await??);
+                assert_eq!(
+                    output,
+                    expected_output(),
+                    "captured bytes must be unchanged"
+                );
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
         }
         "capture-abandoned" => {
             let starting = DirectWorker::start(binary, capture(), config(), fatal)?;
-            let [pid] = children(unsafe { libc::getpid() })[..] else {
-                panic!("start must fork exactly one worker");
-            };
+            let pid = worker_pid();
             drop(starting);
             // Test-only reaping proves the dropped handle requested SIGKILL.
             let mut status = 0;
@@ -241,25 +282,27 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
         root = Path::new("/root");
     }
 
+    let runtime = runtime();
     if case == "recoverable" {
         assert!(
-            DirectWorker::spawn(
+            spawn(
+                &runtime,
                 &binary,
                 sandbox(Path::new("/missing-worker-root")),
-                config(),
-                fatal
+                config()
             )
             .is_err()
         );
-        assert!(DirectWorker::spawn(&binary, sandbox(Path::new("/")), config(), fatal).is_err());
+        assert!(spawn(&runtime, &binary, sandbox(Path::new("/")), config()).is_err());
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o777))?;
-        assert!(DirectWorker::spawn(&binary, sandbox(root), config(), fatal).is_err());
+        assert!(spawn(&runtime, &binary, sandbox(root), config()).is_err());
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))?;
         for (address_space_bytes, max_threads) in
             [(0, 8), (u64::MAX, 8), (1 << 30, 0), (1 << 30, 257)]
         {
             assert!(
-                DirectWorker::spawn(
+                spawn(
+                    &runtime,
                     &binary,
                     SandboxConfig {
                         root,
@@ -270,15 +313,14 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
                         policy: &POLICY,
                         output: WorkerOutput::Discard,
                     },
-                    config(),
-                    fatal
+                    config()
                 )
                 .is_err()
             );
         }
         let mut invalid_config = config();
         invalid_config.request_timeout = Duration::ZERO;
-        assert!(DirectWorker::spawn(&binary, sandbox(root), invalid_config, fatal).is_err());
+        assert!(spawn(&runtime, &binary, sandbox(root), invalid_config).is_err());
 
         // This broker already has a private mount namespace. A host submount under
         // the runtime tree must not be carried into the worker by the root bind.
@@ -318,77 +360,121 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
         .as_ref()
         .map_or(root, |runtime| runtime.root.path());
     let mut limits = config();
-    if matches!(case, "timeout" | "first-request-timeout" | "kill-failure") {
+    if matches!(
+        case,
+        "timeout"
+            | "first-request-timeout"
+            | "kill-failure"
+            | "hung-leftover-idle"
+            | "hung-leftover-check"
+    ) {
         limits.request_timeout = Duration::from_millis(300);
     }
     if case == "startup-timeout" {
         limits.startup_timeout = Duration::from_millis(50);
     }
-    let mut worker =
-        match DirectWorker::spawn(executable, sandbox_for(case, runtime_root), limits, fatal) {
-            Ok((worker, ready)) => {
-                assert_eq!(ready, b"ready");
-                worker
-            }
-            Err(DirectWorkerError::Connection(error)) => fatal(error),
-            Err(error) => return Err(error.into()),
-        };
+    let worker = match spawn(
+        &runtime,
+        executable,
+        sandbox_for(case, runtime_root),
+        limits,
+    ) {
+        Ok((worker, ready)) => {
+            assert_eq!(ready, b"ready");
+            worker
+        }
+        Err(DirectWorkerError::Connection(error)) => fatal(error),
+        Err(error) => return Err(error.into()),
+    };
 
+    runtime.block_on(serve(case, worker))
+}
+
+#[cfg(target_os = "linux")]
+/// Runs the case's requests against a ready worker inside the broker runtime.
+async fn serve(case: &str, mut worker: DirectWorker) -> Result<(), Box<dyn std::error::Error>> {
     if case == "provisioned-runtime" {
         worker.check_alive();
-        assert_eq!(worker.exchange(&request(1))?, request(1));
-        assert_eq!(worker.exchange(&request(2))?, request(2));
-        worker.exchange(&request(253))?;
+        assert_eq!(worker.exchange(request(1)).await?, request(1));
+        assert_eq!(worker.exchange(request(2)).await?, request(2));
+        worker.exchange(request(253)).await?;
         panic!("provisioned worker crash must terminate the broker");
     }
 
     if case == "inherit-output" {
-        assert_eq!(worker.exchange(&request(230))?, request(230));
+        assert_eq!(worker.exchange(request(230)).await?, request(230));
         return Ok(());
     }
 
     if case == "moved-owner" {
         worker.check_alive();
-        std::thread::spawn(move || {
-            assert_eq!(worker.exchange(&request(1)).unwrap(), request(1));
+        // `tokio::spawn` requires `Send`, so this proves the worker can move between tasks.
+        tokio::spawn(async move {
+            assert_eq!(worker.exchange(request(1)).await.unwrap(), request(1));
             worker.check_alive();
-            assert_eq!(worker.exchange(&request(2)).unwrap(), request(2));
+            assert_eq!(worker.exchange(request(2)).await.unwrap(), request(2));
         })
-        .join()
+        .await
         .expect("worker ownership transfer failed");
         return Ok(());
     }
 
+    if case == "cancelled-exchange" {
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(50), worker.exchange(request(237))).await;
+        assert!(cancelled.is_err(), "request 237 must outlast the caller");
+        // The stale response to 237 is discarded, and the worker serves the next request.
+        assert_eq!(worker.exchange(request(1)).await?, request(1));
+        worker.check_alive();
+        return Ok(());
+    }
+
+    if matches!(case, "hung-leftover-idle" | "hung-leftover-check") {
+        let pid = worker_pid();
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(50), worker.exchange(request(252))).await;
+        assert!(cancelled.is_err());
+        if case == "hung-leftover-idle" {
+            worker.idle().await;
+            panic!("idle returned for a hung leftover exchange");
+        }
+        // The worker hangs without exiting, so only the leftover's timeout can reveal it.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!exited(pid), "the hung worker must still be running");
+        worker.check_alive();
+        panic!("check_alive missed a failed leftover exchange");
+    }
+
     if case == "protocol-reject" {
-        assert_eq!(worker.exchange(&request(250))?, b"reject");
+        assert_eq!(worker.exchange(request(250)).await?, b"reject");
         worker.fail();
     }
 
     if matches!(case, "recoverable" | "nitro-root") {
         assert!(matches!(
-            worker.exchange(&[]),
+            worker.exchange(Vec::new()).await,
             Err(ConnectionError::InvalidRequest)
         ));
         assert!(matches!(
-            worker.exchange(&[1; 1025]),
+            worker.exchange(vec![1; 1025]).await,
             Err(ConnectionError::InvalidRequest)
         ));
         for id in 1..=3 {
-            assert_eq!(worker.exchange(&request(id))?, request(id));
+            assert_eq!(worker.exchange(request(id)).await?, request(id));
         }
         assert_eq!(
-            worker.exchange(&request(201))?,
+            worker.exchange(request(201)).await?,
             request(201),
             "worker threads must work"
         );
         for id in 220..=222 {
             assert_eq!(
-                worker.exchange(&request(id))?,
+                worker.exchange(request(id)).await?,
                 request(id),
                 "resource limit check {id}"
             );
         }
-        assert_eq!(worker.exchange(&request(200))?, request(200));
+        assert_eq!(worker.exchange(request(200)).await?, request(200));
         let [pid] = children(unsafe { libc::getpid() })[..] else {
             panic!("expected exactly one worker child");
         };
@@ -421,29 +507,20 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
         "first-request-timeout" | "model-error" | "bad-executable"
     ) {
         let id = if case == "timeout" { 200 } else { 1 };
-        assert_eq!(worker.exchange(&request(id))?, request(id));
+        assert_eq!(worker.exchange(request(id)).await?, request(id));
     }
     if case == "shared-idle-exit" {
-        let worker = std::sync::Mutex::new(worker);
+        let worker = tokio::sync::Mutex::new(worker);
         let [pid] = children(unsafe { libc::getpid() })[..] else {
             panic!("expected exactly one worker child");
         };
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
 
         // A held lock means a request is in flight; the check must neither block nor exit.
-        let busy = worker.lock().unwrap();
+        let busy = worker.try_lock().unwrap();
         tabernaculum::check_alive_if_idle(&worker);
         drop(busy);
 
-        // A panicked request poisons the lock; liveness must still be checked.
-        let _ = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let _request = worker.lock().unwrap();
-                    panic!("request panicked");
-                })
-                .join()
-        });
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while std::time::Instant::now() < deadline {
             tabernaculum::check_alive_if_idle(&worker);
@@ -496,7 +573,7 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
         "bad-executable" => 1,
         _ => panic!("unknown broker case: {case}"),
     };
-    let result = worker.exchange(&request(mode));
+    let result = worker.exchange(request(mode)).await;
     panic!("fatal request returned to the broker: {result:?}");
 }
 
@@ -570,6 +647,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("timeout", Some("worker request timed out")),
         ("first-request-timeout", Some("worker request timed out")),
         ("kill-failure", Some("worker request timed out")),
+        ("cancelled-exchange", None),
+        ("hung-leftover-idle", Some("worker request timed out")),
+        ("hung-leftover-check", Some("worker request timed out")),
         ("model-error", Some("worker socket I/O failed")),
         ("bad-executable", Some("worker socket I/O failed")),
     ] {
@@ -590,12 +670,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Inherited stdio is the broker's own, so the supervisor receives the exact bytes.
     let (stdout, stderr) = expected_output();
-    for case in [
-        "inherit-output",
-        "capture-output",
-        "capture-requires-start",
-        "capture-abandoned",
-    ] {
+    for case in ["inherit-output", "capture-output", "capture-abandoned"] {
         let output = run_broker(case, &root)?;
         let log = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "{case}: {log}");
