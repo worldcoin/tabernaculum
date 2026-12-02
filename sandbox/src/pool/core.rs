@@ -89,13 +89,20 @@ struct Slot<W> {
     state: SlotState<W>,
 }
 
+/// A slot waiting for a replacement launch.
+struct Pending {
+    slot: usize,
+    /// Now for a healthy retirement; the failure backoff otherwise.
+    at: Instant,
+}
+
 struct State<W> {
     slots: Vec<Slot<W>>,
     /// Slots waiting for a replacement, oldest first.
-    pending: VecDeque<usize>,
+    pending: VecDeque<Pending>,
     failures: VecDeque<Instant>,
-    /// Earliest next replacement launch.
-    not_before: Instant,
+    /// Earliest launch after a failure; only moves forward.
+    backoff_until: Instant,
     next_generation: u64,
     shutdown: bool,
 }
@@ -327,8 +334,14 @@ impl<B: Backend> Core<B> {
             }
             let failures =
                 matches!(reason, Retirement::Failed(_)).then(|| self.record_failure(&mut state));
+            // A healthy retirement is replaced at once, even while failures back off.
+            let at = if failures.is_some() {
+                state.backoff_until
+            } else {
+                Instant::now()
+            };
             state.slots[id.slot].state = SlotState::Starting;
-            state.pending.push_back(id.slot);
+            state.pending.push_back(Pending { slot: id.slot, at });
             failures
         };
         self.wake.notify_one();
@@ -352,7 +365,10 @@ impl<B: Backend> Core<B> {
             state.failures.pop_front();
         }
         let failures = state.failures.len();
-        state.not_before = now + self.config.restart.delay(failures);
+        // Jitter may draw a shorter delay than an earlier failure did.
+        state.backoff_until = state
+            .backoff_until
+            .max(now + self.config.restart.delay(failures));
         failures
     }
 
@@ -425,7 +441,8 @@ impl<B: Backend> Core<B> {
             idle: count(|state| matches!(state, SlotState::Idle { .. })),
             busy: count(|state| matches!(state, SlotState::Busy { .. })),
             draining: count(|state| matches!(state, SlotState::Draining { .. })),
-            starting: count(|state| matches!(state, SlotState::Starting)),
+            // A slot being reaped is already on its way to a replacement.
+            starting: count(|state| matches!(state, SlotState::Starting | SlotState::Retiring)),
             recent_failures: state
                 .failures
                 .iter()
@@ -437,7 +454,8 @@ impl<B: Backend> Core<B> {
     /// Ends the enclave if the backend died; retires idle workers that exited, while busy and
     /// draining ones report their own failure.
     fn check_alive(self: &Arc<Self>) {
-        if !self.backend.is_alive() {
+        // A backend stopped by shutdown is not a failure.
+        if !self.backend.is_alive() && !lock(&self.state).shutdown {
             let error = PoolError::Launcher("worker launcher exited".into());
             tracing::error!(dependency = "worker_launcher", %error, "worker launcher failed");
             (self.on_fatal)(error);
@@ -481,8 +499,11 @@ impl<B: Backend> Core<B> {
 
     /// The next replacement launch, if any slot is pending.
     fn next_launch(&self) -> Option<Instant> {
-        let state = lock(&self.state);
-        (!state.pending.is_empty()).then_some(state.not_before)
+        lock(&self.state)
+            .pending
+            .iter()
+            .map(|pending| pending.at)
+            .min()
     }
 
     /// Runs health checks and paced replacements until shutdown, never awaiting a launch.
@@ -510,14 +531,22 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    /// Starts one launch task per pending slot once the backoff has passed.
+    /// Starts one launch task per pending slot whose launch time has passed.
     fn launch_pending(self: &Arc<Self>) {
         let slots: Vec<_> = {
             let mut state = lock(&self.state);
-            if state.shutdown || Instant::now() < state.not_before {
+            if state.shutdown {
                 return;
             }
-            state.pending.drain(..).collect()
+            let now = Instant::now();
+            let (due, waiting) = state
+                .pending
+                .drain(..)
+                .partition(|pending| pending.at <= now);
+            state.pending = waiting;
+            due.into_iter()
+                .map(|pending: Pending| pending.slot)
+                .collect()
         };
         for slot in slots {
             let core = Arc::clone(self);
@@ -542,7 +571,8 @@ impl<B: Backend> Core<B> {
             (self.on_fatal)(error);
         }
         let failures = self.record_failure(&mut state);
-        state.pending.push_front(slot);
+        let at = state.backoff_until;
+        state.pending.push_front(Pending { slot, at });
         drop(state);
         self.wake.notify_one();
         tracing::error!(dependency = "worker", slot, recent_failures = failures, %error, "pooled worker replacement failed");
@@ -608,7 +638,7 @@ impl<B: Backend> Pool<B> {
                     .collect(),
                 pending: VecDeque::new(),
                 failures: VecDeque::new(),
-                not_before: Instant::now(),
+                backoff_until: Instant::now(),
                 next_generation: 0,
                 shutdown: false,
             }),

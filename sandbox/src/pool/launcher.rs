@@ -441,7 +441,9 @@ fn serve(
     // SAFETY: These calls affect only this process. Exiting without unwinding avoids running
     // the parent's destructors in the copy.
     unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != parent {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+            || libc::getppid() != parent
+        {
             libc::_exit(1);
         }
     }

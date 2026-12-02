@@ -232,8 +232,9 @@ impl Backend for Arc<FakeBackend> {
         Ok(())
     }
 
+    /// Like the launcher, a stopped backend reports itself dead.
     fn is_alive(&self) -> bool {
-        !self.launcher_dead.load(Ordering::SeqCst)
+        !self.launcher_dead.load(Ordering::SeqCst) && !self.shut_down.load(Ordering::SeqCst)
     }
 
     async fn shutdown(&self) {
@@ -604,6 +605,25 @@ async fn replacement_launch_failures_back_off_and_retry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn healthy_retirements_skip_the_failure_backoff() {
+    let fake = Arc::new(FakeBackend::default());
+    let mut config = config(2);
+    config.restart.initial_backoff = Duration::from_secs(10);
+    config.restart.max_backoff = Duration::from_secs(10);
+    let pool = start(&fake, config).await;
+    let failed = pool.acquire().await.unwrap();
+    let healthy = pool.acquire().await.unwrap();
+    failed.fail();
+    healthy.retire();
+    eventually(|| fake.spawned.load(Ordering::SeqCst) == 3).await;
+    let started = Instant::now();
+    assert!(!pool.status().is_full());
+    eventually(|| pool.status().is_full()).await;
+    // The failed slot waits out its backoff of at least half the ceiling.
+    assert!(started.elapsed() >= Duration::from_secs(4));
+}
+
+#[tokio::test(start_paused = true)]
 async fn workers_being_reaped_are_no_longer_running() {
     let fake = Arc::new(FakeBackend::default());
     fake.hold_kills.store(true, Ordering::SeqCst);
@@ -615,6 +635,7 @@ async fn workers_being_reaped_are_no_longer_running() {
     assert!(pool.workers().is_empty());
     let status = pool.status();
     assert_eq!((status.idle, status.busy, status.draining), (0, 0, 0));
+    assert_eq!(status.starting, 1);
     assert!(!status.is_full());
     fake.hold_kills.store(false, Ordering::SeqCst);
     eventually(|| pool.status().is_full()).await;

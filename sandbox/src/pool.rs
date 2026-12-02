@@ -182,7 +182,7 @@ pub struct PoolStatus {
     pub busy: usize,
     /// Workers finishing an exchange whose caller stopped waiting.
     pub draining: usize,
-    /// Slots waiting for or running a replacement launch.
+    /// Slots being reaped, waiting for a replacement, or launching one.
     pub starting: usize,
     /// Failures inside the restart window.
     pub recent_failures: usize,
