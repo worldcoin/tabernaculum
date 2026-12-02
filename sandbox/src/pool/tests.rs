@@ -569,6 +569,7 @@ async fn shutdown_stops_launches_and_drains() {
     assert_eq!(fake.spawned.load(Ordering::SeqCst), 2);
 }
 
+/// A one-shot pool with one slot on `fake`.
 async fn one_shot(fake: &Arc<FakeBackend>) -> OneShotPool<Arc<FakeBackend>> {
     OneShotPool::from_pool(start(fake, config(1)).await)
 }
