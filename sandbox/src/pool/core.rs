@@ -621,6 +621,7 @@ pub struct Pool<B: Backend> {
 }
 
 impl<B: Backend> Pool<B> {
+    /// The backend, for backend-specific methods such as captured output.
     pub(super) fn backend(&self) -> &B {
         &self.core.backend
     }

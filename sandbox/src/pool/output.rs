@@ -86,10 +86,12 @@ impl Drain {
         Ok(())
     }
 
+    /// The receiving end, handed out once.
     pub(crate) fn take_receiver(&self) -> Option<mpsc::Receiver<OutputLine>> {
         lock(&self.receiver).take()
     }
 
+    /// Lines lost to a full or dropped receiver.
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -103,6 +105,7 @@ struct Line {
     partial: Vec<u8>,
 }
 
+/// Reads one pipe until EOF, delivering lines without ever waiting on the receiver.
 async fn drain(
     mut line: Line,
     mut reader: impl AsyncRead + Unpin,
@@ -154,6 +157,7 @@ fn split(line: &mut Line, bytes: &[u8], deliver: &mut impl FnMut(OutputLine)) {
     }
 }
 
+/// Delivers the line in progress and starts a new one.
 fn emit(line: &mut Line, continued: bool, deliver: &mut impl FnMut(OutputLine)) {
     deliver(OutputLine {
         worker: line.worker,
@@ -176,6 +180,7 @@ mod tests {
         generation: 7,
     };
 
+    /// A complete line from the test worker.
     fn line(stream: OutputStream, bytes: &[u8]) -> OutputLine {
         OutputLine {
             worker: WORKER,
@@ -197,6 +202,7 @@ mod tests {
         writer
     }
 
+    /// The drain future for one stream, built as `Drain::add` builds it.
     fn drain_task(
         drain: &Drain,
         line: Line,
@@ -210,6 +216,7 @@ mod tests {
         )
     }
 
+    /// The next line, failing after two seconds.
     async fn receive(receiver: &mut mpsc::Receiver<OutputLine>) -> OutputLine {
         tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
