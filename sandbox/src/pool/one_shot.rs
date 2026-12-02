@@ -45,8 +45,8 @@ impl<B: Backend> OneShotPool<B> {
     /// Sends one request to a fresh worker, kills it, and returns the response undecoded.
     ///
     /// # Cancel safety
-    /// Dropping this future discards the response; the worker is still killed once its
-    /// exchange finishes.
+    /// Dropping this future discards the response and kills the worker at once, without
+    /// waiting for its exchange.
     ///
     /// # Errors
     /// Returns [`PoolError::Request`] for an invalid request, [`PoolError::Worker`] when the
