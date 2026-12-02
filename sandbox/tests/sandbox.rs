@@ -6,8 +6,8 @@ use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, process::Command, 
 
 #[cfg(target_os = "linux")]
 use tabernaculum::{
-    ConnectionConfig, ConnectionError, Limits, SandboxConfig, SeccompPolicy, WORKER_UID, Worker,
-    WorkerError, WorkerOutput,
+    ConnectionConfig, ConnectionError, DIRECT_WORKER_UID, DirectWorker, DirectWorkerError, Limits,
+    SandboxConfig, SeccompPolicy, WorkerOutput,
 };
 
 #[cfg(target_os = "linux")]
@@ -90,8 +90,7 @@ fn fatal(error: ConnectionError) -> ! {
 }
 
 #[cfg(target_os = "linux")]
-fn children() -> Vec<i32> {
-    let pid = unsafe { libc::getpid() };
+fn children(pid: i32) -> Vec<i32> {
     std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
         .unwrap()
         .split_whitespace()
@@ -109,7 +108,7 @@ fn capture_broker(
     let capture = || sandbox_for("capture-output", root);
     match case {
         "capture-output" => {
-            let mut starting = Worker::start(binary, capture(), config(), fatal)?;
+            let mut starting = DirectWorker::start(binary, capture(), config(), fatal)?;
             let readers = [starting.take_stdout(), starting.take_stderr()].map(|pipe| {
                 let mut pipe = pipe.expect("captured stream");
                 std::thread::spawn(move || {
@@ -134,17 +133,17 @@ fn capture_broker(
         }
         "capture-requires-start" => {
             assert!(matches!(
-                Worker::spawn(binary, capture(), config(), fatal),
-                Err(WorkerError::InvalidSandbox(_))
+                DirectWorker::spawn(binary, capture(), config(), fatal),
+                Err(DirectWorkerError::InvalidSandbox(_))
             ));
             assert!(
-                children().is_empty(),
+                children(unsafe { libc::getpid() }).is_empty(),
                 "spawn must reject capture before forking"
             );
         }
         "capture-abandoned" => {
-            let starting = Worker::start(binary, capture(), config(), fatal)?;
-            let [pid] = children()[..] else {
+            let starting = DirectWorker::start(binary, capture(), config(), fatal)?;
+            let [pid] = children(unsafe { libc::getpid() })[..] else {
                 panic!("start must fork exactly one worker");
             };
             drop(starting);
@@ -244,7 +243,7 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
 
     if case == "recoverable" {
         assert!(
-            Worker::spawn(
+            DirectWorker::spawn(
                 &binary,
                 sandbox(Path::new("/missing-worker-root")),
                 config(),
@@ -252,15 +251,15 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
             )
             .is_err()
         );
-        assert!(Worker::spawn(&binary, sandbox(Path::new("/")), config(), fatal).is_err());
+        assert!(DirectWorker::spawn(&binary, sandbox(Path::new("/")), config(), fatal).is_err());
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o777))?;
-        assert!(Worker::spawn(&binary, sandbox(root), config(), fatal).is_err());
+        assert!(DirectWorker::spawn(&binary, sandbox(root), config(), fatal).is_err());
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))?;
         for (address_space_bytes, max_threads) in
             [(0, 8), (u64::MAX, 8), (1 << 30, 0), (1 << 30, 257)]
         {
             assert!(
-                Worker::spawn(
+                DirectWorker::spawn(
                     &binary,
                     SandboxConfig {
                         root,
@@ -279,7 +278,7 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
         }
         let mut invalid_config = config();
         invalid_config.request_timeout = Duration::ZERO;
-        assert!(Worker::spawn(&binary, sandbox(root), invalid_config, fatal).is_err());
+        assert!(DirectWorker::spawn(&binary, sandbox(root), invalid_config, fatal).is_err());
 
         // This broker already has a private mount namespace. A host submount under
         // the runtime tree must not be carried into the worker by the root bind.
@@ -325,15 +324,15 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
     if case == "startup-timeout" {
         limits.startup_timeout = Duration::from_millis(50);
     }
-    let mut worker = match Worker::spawn(executable, sandbox_for(case, runtime_root), limits, fatal)
-    {
-        Ok((worker, ready)) => {
-            assert_eq!(ready, b"ready");
-            worker
-        }
-        Err(WorkerError::Connection(error)) => fatal(error),
-        Err(error) => return Err(error.into()),
-    };
+    let mut worker =
+        match DirectWorker::spawn(executable, sandbox_for(case, runtime_root), limits, fatal) {
+            Ok((worker, ready)) => {
+                assert_eq!(ready, b"ready");
+                worker
+            }
+            Err(DirectWorkerError::Connection(error)) => fatal(error),
+            Err(error) => return Err(error.into()),
+        };
 
     if case == "provisioned-runtime" {
         worker.check_alive();
@@ -390,10 +389,9 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
             );
         }
         assert_eq!(worker.exchange(&request(200))?, request(200));
-        let children_path = format!("/proc/self/task/{}/children", unsafe { libc::getpid() });
-        let pid = std::fs::read_to_string(children_path)?
-            .trim()
-            .parse::<i32>()?;
+        let [pid] = children(unsafe { libc::getpid() })[..] else {
+            panic!("expected exactly one worker child");
+        };
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
         for name in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
             assert!(
@@ -404,7 +402,7 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
             );
         }
         assert!(status.contains(&format!(
-            "Uid:\t{WORKER_UID}\t{WORKER_UID}\t{WORKER_UID}\t{WORKER_UID}"
+            "Uid:\t{DIRECT_WORKER_UID}\t{DIRECT_WORKER_UID}\t{DIRECT_WORKER_UID}\t{DIRECT_WORKER_UID}"
         )));
         drop(worker);
 
@@ -427,10 +425,9 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
     }
     if case == "shared-idle-exit" {
         let worker = std::sync::Mutex::new(worker);
-        let children_path = format!("/proc/self/task/{}/children", unsafe { libc::getpid() });
-        let pid = std::fs::read_to_string(children_path)?
-            .trim()
-            .parse::<i32>()?;
+        let [pid] = children(unsafe { libc::getpid() })[..] else {
+            panic!("expected exactly one worker child");
+        };
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
 
         // A held lock means a request is in flight; the check must neither block nor exit.
@@ -456,10 +453,9 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
     }
     if case == "idle-exit" {
         worker.check_alive();
-        let children_path = format!("/proc/self/task/{}/children", unsafe { libc::getpid() });
-        let pid = std::fs::read_to_string(children_path)?
-            .trim()
-            .parse::<i32>()?;
+        let [pid] = children(unsafe { libc::getpid() })[..] else {
+            panic!("expected exactly one worker child");
+        };
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
 
         // No request, handshake or reaper is needed to detect the idle worker's exit.
@@ -637,5 +633,5 @@ fn run_broker(case: &str, root: &Path) -> std::io::Result<std::process::Output> 
 #[cfg(not(target_os = "linux"))]
 /// The broker RPC tests remain portable; Minijail execution requires Linux.
 fn main() {
-    eprintln!("sandbox process tests require Linux");
+    eprintln!("sandbox integration tests require Linux");
 }

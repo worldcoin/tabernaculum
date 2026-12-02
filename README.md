@@ -74,15 +74,15 @@ when its boot attestation has zeroed PCRs:
 ```rust
 // Worker bytes go straight to the enclave's own stdout/stderr, the Nitro console.
 let output = if debug_enclave { WorkerOutput::Inherit } else { WorkerOutput::Discard };
-let (mut worker, ready) = Worker::spawn(&binary, SandboxConfig { output, ..sandbox }, config, failed)?;
+let (mut worker, ready) = DirectWorker::spawn(&binary, SandboxConfig { output, ..sandbox }, config, failed)?;
 ```
 
-`WorkerOutput::Capture` requires `Worker::start`, which forks the worker and returns before the
+`WorkerOutput::Capture` requires `DirectWorker::start`, which forks the worker and returns before the
 readiness wait, so the caller can drain output while the worker initializes. The handles are
 `std::io::PipeReader`s that reach EOF when the worker exits; consume them like `ChildStdout`:
 
 ```rust
-let mut starting = Worker::start(&binary, SandboxConfig { output: WorkerOutput::Capture, ..sandbox }, config, failed)?;
+let mut starting = DirectWorker::start(&binary, SandboxConfig { output: WorkerOutput::Capture, ..sandbox }, config, failed)?;
 let stderr = starting.take_stderr().expect("capture mode");
 std::thread::spawn(move || {
     for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -93,7 +93,7 @@ let (worker, ready) = starting.ready()?;
 ```
 
 As with `Stdio::piped`, an undrained pipe blocks the worker once full, and dropping a reader makes
-the worker's writes fail. `Worker::spawn` rejects `Capture`.
+the worker's writes fail. `DirectWorker::spawn` rejects `Capture`.
 
 ## Bootstrap format compatibility
 
