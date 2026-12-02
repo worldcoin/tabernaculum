@@ -58,7 +58,8 @@ pub trait Backend: Send + Sync + 'static {
     fn kill(&self, worker: Self::Worker) -> impl Future<Output = Result<(), PoolError>> + Send;
     /// False once workers can no longer be started or reaped; never waits.
     fn is_alive(&self) -> bool;
-    /// Stops the backend for good and waits until it has reaped every worker.
+    /// Stops the backend for good and waits until it has reaped every worker. Dropping the
+    /// backend must stop it too.
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
 
@@ -101,7 +102,7 @@ struct State<W> {
 
 impl<W> State<W> {
     /// Takes the first idle worker and marks its slot busy. The caller holds its permit.
-    fn take_idle(&mut self) -> Option<(WorkerId, W, bool)> {
+    fn take_idle(&mut self) -> Option<(WorkerId, W)> {
         let (slot, entry) = self
             .slots
             .iter_mut()
@@ -117,7 +118,7 @@ impl<W> State<W> {
             slot,
             generation: entry.generation,
         };
-        Some((id, worker, kill))
+        Some((id, worker))
     }
 }
 
@@ -182,7 +183,8 @@ impl<B: Backend> Core<B> {
         };
         let (worker, ready) = spawned?;
         if !(self.config.ready)(&ready) {
-            self.reap(worker).await;
+            // A failed kill is returned like any launcher failure, so a failing start reports it.
+            self.backend.kill(worker).await?;
             return Err(PoolError::Launch("rejected readiness frame".into()));
         }
         let rejected = {
@@ -228,7 +230,7 @@ impl<B: Backend> Core<B> {
         if state.shutdown {
             return Err(PoolError::ShutDown);
         }
-        let (id, worker, _) = state.take_idle().expect("a permit stands for an idle slot");
+        let (id, worker) = state.take_idle().expect("a permit stands for an idle slot");
         Ok(Lease {
             core: Arc::clone(self),
             id,
@@ -549,16 +551,17 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    /// Stops handing out workers and returns every idle one; idempotent.
-    fn close(&self) -> Vec<B::Worker> {
-        let mut state = lock(&self.state);
-        if state.shutdown {
-            return Vec::new();
-        }
-        state.shutdown = true;
+    /// Stops handing out workers and launching new ones; idempotent.
+    fn begin_shutdown(&self) {
+        lock(&self.state).shutdown = true;
         self.shutdown.send_replace(true);
         self.idle.close();
-        state
+    }
+
+    /// Shuts down and returns every idle worker; idempotent.
+    fn close(&self) -> Vec<B::Worker> {
+        self.begin_shutdown();
+        lock(&self.state)
             .slots
             .iter_mut()
             .filter_map(|slot| {
@@ -632,7 +635,7 @@ impl<B: Backend> Pool<B> {
                 && failure.is_none()
             {
                 // Stops the other launches; the shutdown below reaps what already started.
-                pool.core.shutdown.send_replace(true);
+                pool.core.begin_shutdown();
                 failure = Some(error);
             }
         }
@@ -693,8 +696,8 @@ impl<B: Backend> Pool<B> {
     }
 
     /// Stops the pool: no more workers are handed out, idle workers are killed, background
-    /// tasks end, and the backend reaps every worker. Leases still held stay usable until they
-    /// drop, but their workers are killed then.
+    /// tasks end, and the backend reaps every worker. Leases still held stay usable; each
+    /// worker is killed when its lease drops, and the backend stops after the last one.
     pub async fn shutdown(mut self) {
         for worker in self.core.close() {
             self.core.reap(worker).await;
@@ -710,20 +713,23 @@ impl<B: Backend> Pool<B> {
                 "pool tasks still running at shutdown"
             );
         }
-        self.core.backend.shutdown().await;
-        let leases = Arc::strong_count(&self.core) - 1;
-        if leases > 0 {
+        // Leases and stuck tasks still need the backend; the last of them to drop stops it.
+        let holders = Arc::strong_count(&self.core) - 1;
+        if holders == 0 {
+            self.core.backend.shutdown().await;
+        } else {
             tracing::warn!(
                 dependency = "worker",
-                leases,
-                "pool shut down with leases still held"
+                holders,
+                "pool shut down with leases or tasks still held"
             );
         }
     }
 }
 
 impl<B: Backend> Drop for Pool<B> {
-    /// Does what `shutdown` does without waiting; skipped after `shutdown`.
+    /// Does what `shutdown` does without waiting; skipped after `shutdown`. The backend stops
+    /// when the last lease or task drops it.
     fn drop(&mut self) {
         if self.tasks.take().is_none() {
             return;
@@ -735,7 +741,6 @@ impl<B: Backend> Drop for Pool<B> {
             for worker in idle {
                 core.reap(worker).await;
             }
-            core.backend.shutdown().await;
         });
     }
 }

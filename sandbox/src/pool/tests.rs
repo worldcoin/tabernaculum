@@ -223,7 +223,8 @@ impl Backend for Arc<FakeBackend> {
         wait_while(&self.hold_kills).await;
         worker.alive.store(false, Ordering::SeqCst);
         drop(worker);
-        if self.failing_kills.load(Ordering::SeqCst) {
+        // A stopped launcher, like a dead one, can no longer reap.
+        if self.failing_kills.load(Ordering::SeqCst) || self.shut_down.load(Ordering::SeqCst) {
             self.kill_failures.fetch_add(1, Ordering::SeqCst);
             return Err(PoolError::Launcher("fixture kill failure".into()));
         }
@@ -508,12 +509,23 @@ async fn shutdown_reaps_idle_and_released_workers() {
     let pool = start(&fake, config(2)).await;
     let mut lease = pool.acquire().await.unwrap();
     pool.shutdown().await;
-    assert!(fake.shut_down.load(Ordering::SeqCst));
     assert_eq!(fake.reaped.load(Ordering::SeqCst), 1);
-    // A lease held through shutdown keeps working, and its worker is killed when it ends.
+    // A lease held through shutdown keeps working and keeps the backend running; its worker
+    // is killed when it ends, and the last reference to the backend goes with it.
+    assert!(!fake.shut_down.load(Ordering::SeqCst));
     assert_eq!(lease.exchange(b"x".to_vec()).await.unwrap(), b"x");
     drop(lease);
-    eventually(|| fake.reaped.load(Ordering::SeqCst) == 2).await;
+    eventually(|| Arc::strong_count(&fake) == 1).await;
+    assert_eq!(fake.reaped.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.kill_failures.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_pool_reaps_idle_workers_before_the_backend() {
+    let fake = Arc::new(FakeBackend::default());
+    drop(start(&fake, config(2)).await);
+    eventually(|| Arc::strong_count(&fake) == 1).await;
+    assert_eq!(fake.reaped.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -653,7 +665,7 @@ async fn start_fails_cleanly_on_invalid_configuration_or_launch() {
         Err(PoolError::Launch(_))
     ));
     assert_eq!(fake.reaped.load(Ordering::SeqCst), 2);
-    assert!(fake.shut_down.load(Ordering::SeqCst));
+    assert!(fake.shut_down.swap(false, Ordering::SeqCst));
     *lock(&fake.failing_slot) = None;
 
     let mut rejecting = config(1);
@@ -663,6 +675,13 @@ async fn start_fails_cleanly_on_invalid_configuration_or_launch() {
         Err(PoolError::Launch(_))
     ));
     assert_eq!(fake.reaped.load(Ordering::SeqCst), 3);
+
+    // A worker that cannot be reaped during start fails the start instead of the enclave.
+    fake.failing_kills.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        Pool::new(Arc::clone(&fake), rejecting, unexpected_fatal).await,
+        Err(PoolError::Launcher(_))
+    ));
 }
 
 static LAUNCHER_DIED: AtomicBool = AtomicBool::new(false);

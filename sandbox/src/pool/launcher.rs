@@ -147,7 +147,7 @@ impl Drop for Launcher {
     fn drop(&mut self) {
         if let Some(control) = self.control.take() {
             drop(control);
-            reap_launcher(self.pid, true);
+            reap_launcher_detached(self.pid, true);
         }
     }
 }
@@ -164,15 +164,27 @@ impl Pool<LauncherConnection> {
         pool_config: PoolConfig,
         on_fatal: fn(PoolError) -> !,
     ) -> Result<Self, PoolError> {
-        pool_config.validate()?;
         let control = launcher
             .control
             .take()
             .expect("an unstarted launcher holds its control socket");
+        let prepared = match pool_config.validate() {
+            Ok(()) => AsyncSeqPacket::new(control).map_err(launcher_error),
+            Err(error) => {
+                drop(control);
+                Err(error)
+            }
+        };
+        let control = match prepared {
+            Ok(control) => control,
+            // The closed control socket makes the launcher exit; the pool no longer owns it.
+            Err(error) => {
+                reap_launcher_off_runtime(launcher.pid, true).await;
+                return Err(error);
+            }
+        };
         let connection = LauncherConnection {
-            control: Arc::new(tokio::sync::Mutex::new(Some(
-                AsyncSeqPacket::new(control).map_err(launcher_error)?,
-            ))),
+            control: Arc::new(tokio::sync::Mutex::new(Some(control))),
             pid: launcher.pid,
             connection: launcher.connection.clone(),
             reaped: AtomicBool::new(false),
@@ -287,17 +299,7 @@ impl Backend for LauncherConnection {
         }
         // Closing the control socket makes the launcher kill and reap its workers, then exit.
         let answering = self.control.lock().await.take().is_some();
-        let pid = self.pid;
-        if tokio::task::spawn_blocking(move || reap_launcher(pid, answering))
-            .await
-            .is_err()
-        {
-            tracing::error!(
-                dependency = "worker_launcher",
-                pid,
-                "launcher reap task failed"
-            );
-        }
+        reap_launcher_off_runtime(self.pid, answering).await;
     }
 }
 
@@ -314,11 +316,29 @@ impl Drop for LauncherConnection {
             .try_lock()
             .map(|mut control| control.take().is_some())
             .unwrap_or(true);
-        let pid = self.pid;
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(move || reap_launcher(pid, answering))),
-            Err(_) => reap_launcher(pid, answering),
-        }
+        reap_launcher_detached(self.pid, answering);
+    }
+}
+
+/// Runs `reap_launcher` on a blocking thread and waits for it.
+async fn reap_launcher_off_runtime(pid: libc::pid_t, answering: bool) {
+    if tokio::task::spawn_blocking(move || reap_launcher(pid, answering))
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            dependency = "worker_launcher",
+            pid,
+            "launcher reap task failed"
+        );
+    }
+}
+
+/// Runs `reap_launcher` without waiting, off the runtime's worker threads when inside one.
+fn reap_launcher_detached(pid: libc::pid_t, answering: bool) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(move || reap_launcher(pid, answering))),
+        Err(_) => reap_launcher(pid, answering),
     }
 }
 
