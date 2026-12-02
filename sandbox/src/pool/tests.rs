@@ -63,6 +63,7 @@ struct FakeBackend {
 }
 
 impl Default for FakeBackend {
+    /// No failures, no delays, and launches never held.
     fn default() -> Self {
         Self {
             spawned: AtomicUsize::new(0),
@@ -93,11 +94,13 @@ struct FakeWorker {
 }
 
 impl Drop for FakeWorker {
+    /// Stops the fake worker's task with the worker.
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
+/// Length-prefixes `payload` as the transport does.
 fn frame(payload: &[u8]) -> Vec<u8> {
     let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
     bytes.extend_from_slice(payload);
@@ -140,6 +143,7 @@ async fn wait_while(flag: &AtomicBool) {
 }
 
 impl Endpoint for FakeWorker {
+    /// Sends one request over the fake worker's connection.
     fn exchange(
         &mut self,
         request: Vec<u8>,
@@ -147,22 +151,27 @@ impl Endpoint for FakeWorker {
         self.connection.exchange(request)
     }
 
+    /// Waits until no exchange is in flight.
     fn idle(&mut self) -> impl Future<Output = Result<(), ConnectionError>> + Send {
         self.connection.idle()
     }
 
+    /// An exchange is still running.
     fn in_flight(&self) -> bool {
         self.connection.in_flight()
     }
 
+    /// The failure that closed the connection, if any.
     fn failure(&self) -> Option<&ConnectionError> {
         self.connection.failure()
     }
 
+    /// Closes the connection for good with `error`.
     fn close(&mut self, error: ConnectionError) {
         self.connection.close(error);
     }
 
+    /// Alive until killed or its connection fails.
     fn is_alive(&mut self) -> bool {
         self.connection.poll_in_flight();
         self.alive.load(Ordering::SeqCst) && self.connection.failure().is_none()
@@ -172,6 +181,7 @@ impl Endpoint for FakeWorker {
 impl Backend for Arc<FakeBackend> {
     type Worker = FakeWorker;
 
+    /// Starts a fake worker task behind a real connection, honoring the failure and hold knobs.
     async fn spawn(&self, id: WorkerId) -> Result<(FakeWorker, Vec<u8>), PoolError> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         if attempt >= self.hold_from.load(Ordering::SeqCst) {
@@ -218,6 +228,7 @@ impl Backend for Arc<FakeBackend> {
         ))
     }
 
+    /// Stops the fake worker; fails once the backend is stopped or kills are set to fail.
     async fn kill(&self, worker: FakeWorker) -> Result<(), PoolError> {
         self.killing.fetch_add(1, Ordering::SeqCst);
         wait_while(&self.hold_kills).await;
@@ -237,15 +248,18 @@ impl Backend for Arc<FakeBackend> {
         !self.launcher_dead.load(Ordering::SeqCst) && !self.shut_down.load(Ordering::SeqCst)
     }
 
+    /// Marks the backend stopped.
     async fn shutdown(&self) {
         self.shut_down.store(true, Ordering::SeqCst);
     }
 }
 
+/// Fails the test on any fatal pool error.
 fn unexpected_fatal(error: PoolError) -> ! {
     panic!("unexpected fatal pool error: {error}");
 }
 
+/// A pool of `size` with fast health checks and millisecond backoff.
 fn config(size: usize) -> PoolConfig {
     PoolConfig {
         size,
@@ -260,6 +274,7 @@ fn config(size: usize) -> PoolConfig {
     }
 }
 
+/// Starts a pool on `fake` that treats any fatal error as a test failure.
 async fn start(fake: &Arc<FakeBackend>, config: PoolConfig) -> Pool<Arc<FakeBackend>> {
     Pool::new(Arc::clone(fake), config, unexpected_fatal)
         .await
@@ -707,6 +722,7 @@ async fn start_fails_cleanly_on_invalid_configuration_or_launch() {
 
 static LAUNCHER_DIED: AtomicBool = AtomicBool::new(false);
 
+/// Records a launcher failure, then parks as an exiting enclave would.
 fn launcher_fatal(error: PoolError) -> ! {
     assert!(matches!(error, PoolError::Launcher(_)), "{error}");
     LAUNCHER_DIED.store(true, Ordering::SeqCst);
@@ -729,6 +745,7 @@ fn a_dead_launcher_is_fatal_while_workers_idle() {
 
 static HELD_LAUNCHER_DIED: AtomicBool = AtomicBool::new(false);
 
+/// Records a launcher failure during a held launch, then parks.
 fn held_launcher_fatal(error: PoolError) -> ! {
     assert!(matches!(error, PoolError::Launcher(_)), "{error}");
     HELD_LAUNCHER_DIED.store(true, Ordering::SeqCst);
@@ -753,6 +770,7 @@ fn a_dead_launcher_is_fatal_while_a_replacement_hangs() {
 
 static SHUTDOWN_FATAL: AtomicBool = AtomicBool::new(false);
 
+/// Records any fatal error during shutdown, then parks.
 fn shutdown_fatal(_: PoolError) -> ! {
     SHUTDOWN_FATAL.store(true, Ordering::SeqCst);
     park_forever()
@@ -781,6 +799,7 @@ fn a_failed_reap_during_shutdown_is_not_fatal() {
 
 static CRASH_LOOP: AtomicUsize = AtomicUsize::new(0);
 
+/// Records the crash-loop failure count, then parks.
 fn crash_loop_fatal(error: PoolError) -> ! {
     let PoolError::CrashLoop { failures } = error else {
         panic!("unexpected fatal pool error: {error}");

@@ -153,6 +153,7 @@ struct Core<B: Backend> {
     task_guard: Mutex<Option<mpsc::Sender<()>>>,
 }
 
+/// Locks `mutex`, ignoring poisoning.
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // State updates never panic midway, so a poisoned state is still consistent.
     mutex
@@ -225,6 +226,7 @@ impl<B: Backend> Core<B> {
         }
     }
 
+    /// Waits for an idle worker in arrival order and leases it.
     async fn acquire(self: &Arc<Self>) -> Result<Lease<B>, PoolError> {
         // Cancel-safe: a dropped acquire gives up its place and holds no permit.
         self.idle
@@ -324,6 +326,7 @@ impl<B: Backend> Core<B> {
         self.spawn_task(async move { core.finish_retire(id, worker, reason).await });
     }
 
+    /// Reaps the worker, counts a failure, and queues the slot for a replacement.
     async fn finish_retire(self: Arc<Self>, id: WorkerId, worker: B::Worker, reason: Retirement) {
         self.reap(worker).await;
         let failures = {
@@ -378,6 +381,7 @@ impl<B: Backend> Core<B> {
         (self.on_fatal)(PoolError::CrashLoop { failures });
     }
 
+    /// Kills an idle or draining worker now, or a busy one when its lease ends.
     fn kill(self: &Arc<Self>, id: WorkerId) -> Result<(), PoolError> {
         let mut state = lock(&self.state);
         let entry = state
@@ -412,6 +416,7 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
+    /// IDs of the slots holding a running worker.
     fn workers(&self) -> Vec<WorkerId> {
         lock(&self.state)
             .slots
@@ -430,6 +435,7 @@ impl<B: Backend> Core<B> {
             .collect()
     }
 
+    /// Counts slots by state, plus failures inside the restart window.
     fn status(&self) -> PoolStatus {
         let state = lock(&self.state);
         let count = |pred: fn(&SlotState<B::Worker>) -> bool| {
@@ -837,6 +843,7 @@ impl<B: Backend> Lease<B> {
 }
 
 impl<B: Backend> Drop for Lease<B> {
+    /// Returns the worker to the pool, draining or retiring it as its state requires.
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.core.release(self.id, worker);

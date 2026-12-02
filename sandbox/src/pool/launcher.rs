@@ -52,6 +52,7 @@ enum Request {
 }
 
 impl Request {
+    /// Encodes the request as a fixed-size control message.
     fn encode(&self) -> [u8; REQUEST_BYTES] {
         let (op, slot, pid) = match *self {
             Self::Spawn { slot } => (OP_SPAWN, slot, 0),
@@ -64,6 +65,7 @@ impl Request {
         bytes
     }
 
+    /// Decodes a control message; `None` for a wrong size, opcode or slot.
     fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != REQUEST_BYTES {
             return None;
@@ -205,6 +207,7 @@ pub struct LauncherConnection {
 }
 
 impl LauncherConnection {
+    /// Sends one request to the launcher and returns the worker PID and any passed socket.
     async fn request(&self, request: Request) -> Result<(libc::pid_t, Option<OwnedFd>), PoolError> {
         let control = Arc::clone(&self.control);
         // Its own task, so a cancelled launch or retire never cuts a round trip in half.
@@ -240,6 +243,7 @@ impl LauncherConnection {
     }
 }
 
+/// Turns a launcher reply into a PID and socket, or the launcher's error.
 fn decode_reply(
     request: &Request,
     reply: &[u8],
@@ -260,6 +264,7 @@ fn decode_reply(
 impl Backend for LauncherConnection {
     type Worker = PooledWorker;
 
+    /// Asks the launcher to fork a worker for `id`'s slot and waits for its readiness frame.
     async fn spawn(&self, id: WorkerId) -> Result<(PooledWorker, Vec<u8>), PoolError> {
         let slot =
             u32::try_from(id.slot).map_err(|_| PoolError::InvalidConfig("slot out of range"))?;
@@ -279,6 +284,7 @@ impl Backend for LauncherConnection {
         }
     }
 
+    /// Asks the launcher to kill and reap the worker.
     async fn kill(&self, worker: PooledWorker) -> Result<(), PoolError> {
         self.request(Request::Kill { pid: worker.pid })
             .await
@@ -293,6 +299,7 @@ impl Backend for LauncherConnection {
         control.as_ref().is_some_and(|fd| idle_open(fd.as_raw_fd()))
     }
 
+    /// Closes the control socket, which makes the launcher kill its workers and exit, then reaps it.
     async fn shutdown(&self) {
         if self.reaped.swap(true, Ordering::SeqCst) {
             return;
@@ -383,6 +390,7 @@ pub struct PooledWorker {
 }
 
 impl Endpoint for PooledWorker {
+    /// Sends one request over the worker's connection.
     fn exchange(
         &mut self,
         request: Vec<u8>,
@@ -390,22 +398,27 @@ impl Endpoint for PooledWorker {
         self.connection.exchange(request)
     }
 
+    /// Waits until no exchange is in flight.
     fn idle(&mut self) -> impl Future<Output = Result<(), ConnectionError>> + Send {
         self.connection.idle()
     }
 
+    /// An exchange is still running.
     fn in_flight(&self) -> bool {
         self.connection.in_flight()
     }
 
+    /// The failure that closed the connection, if any.
     fn failure(&self) -> Option<&ConnectionError> {
         self.connection.failure()
     }
 
+    /// Closes the connection for good with `error`.
     fn close(&mut self, error: ConnectionError) {
         self.connection.close(error);
     }
 
+    /// The connection has not failed and an idle socket is still open.
     fn is_alive(&mut self) -> bool {
         self.connection.poll_in_flight();
         if self.connection.failure().is_some() {
@@ -491,6 +504,7 @@ fn serve(
     unsafe { libc::_exit(0) }
 }
 
+/// Builds a reply: status, PID, and the message cut to fit at a character boundary.
 fn reply(status: u8, pid: libc::pid_t, message: &str) -> Vec<u8> {
     let mut reply = vec![status];
     reply.extend_from_slice(&pid.to_le_bytes());
@@ -535,6 +549,7 @@ fn close_inherited(keep: &[RawFd]) -> io::Result<()> {
     Ok(())
 }
 
+/// Wraps a control-socket error, naming timeouts as such.
 fn launcher_error(error: io::Error) -> PoolError {
     let error = if matches!(
         error.kind(),

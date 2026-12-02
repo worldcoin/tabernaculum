@@ -83,6 +83,7 @@ pub struct RestartPolicy {
 }
 
 impl Default for RestartPolicy {
+    /// Backs off from 100 ms up to 10 s and allows five failures a minute.
     fn default() -> Self {
         Self {
             initial_backoff: Duration::from_millis(100),
@@ -125,6 +126,7 @@ pub struct PoolConfig {
 }
 
 impl Default for PoolConfig {
+    /// One slot, a health check each second, and the default readiness frame.
     fn default() -> Self {
         Self {
             size: 1,
@@ -136,6 +138,7 @@ impl Default for PoolConfig {
 }
 
 impl PoolConfig {
+    /// Rejects sizes, intervals and backoffs the pool cannot run with.
     fn validate(&self) -> Result<(), PoolError> {
         let restart = &self.restart;
         let reason = if !(1..=MAX_POOL_SIZE).contains(&self.size) {
@@ -166,6 +169,7 @@ pub struct WorkerId {
 }
 
 impl fmt::Display for WorkerId {
+    /// Formats as `slot#generation`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}#{}", self.slot, self.generation)
     }

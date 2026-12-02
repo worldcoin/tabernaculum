@@ -90,12 +90,14 @@ fn fatal(error: ConnectionError) -> ! {
     std::process::exit(FATAL_EXIT);
 }
 
+/// Exits with `FATAL_EXIT` so the parent test can see the fatal path ran.
 #[cfg(target_os = "linux")]
 fn pool_fatal(error: PoolError) -> ! {
     eprintln!("fatal_worker:{error}");
     std::process::exit(FATAL_EXIT);
 }
 
+/// A pool with fast health checks and short backoff for the Minijail tests.
 #[cfg(target_os = "linux")]
 fn pool_config(size: usize, max_failures: usize) -> PoolConfig {
     PoolConfig {
@@ -168,6 +170,7 @@ fn pool_broker(case: &str, binary: &File, root: &Path) -> Result<(), Box<dyn std
     runtime().block_on(pool_case(case, launcher, broker))
 }
 
+/// Runs the named pool scenario against a real launcher.
 #[cfg(target_os = "linux")]
 async fn pool_case(
     case: &str,

@@ -139,12 +139,14 @@ impl AsyncSeqPacket {
 }
 
 impl AsRawFd for AsyncSeqPacket {
+    /// The registered socket's descriptor.
     fn as_raw_fd(&self) -> RawFd {
         self.0.get_ref().as_raw_fd()
     }
 }
 
 impl AsRawFd for SeqPacket {
+    /// The socket's descriptor.
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_raw_fd()
     }
