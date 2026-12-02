@@ -66,9 +66,9 @@ pub enum WorkerOutput {
     Discard,
     /// The enclave's own stdout and stderr; worker bytes reach them unchanged.
     Inherit,
-    /// Pipes read through [`crate::StartingDirectWorker::take_stdout`] and
-    /// [`crate::StartingDirectWorker::take_stderr`]; requires [`crate::DirectWorker::start`]. An
-    /// undrained pipe blocks the worker once full.
+    /// Async pipes read through [`crate::StartingDirectWorker::take_stdout`] and
+    /// [`crate::StartingDirectWorker::take_stderr`] inside the runtime. An undrained pipe blocks
+    /// the worker once full.
     Capture,
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn launch(
     }
 
     // Minijail::drop only frees the parent's configuration; it neither signals nor waits
-    // for the child, so this owner can move to a blocking worker thread.
+    // for the child, so this owner can move between tasks.
     drop(jail);
     // Close the parent's duplicate so an initialization failure is observed as EOF.
     drop(child);

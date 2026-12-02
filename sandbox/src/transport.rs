@@ -1,13 +1,14 @@
-//! Deadline-bounded length framing over the worker's Unix socket.
+//! Length framing over the worker's Unix socket; callers bound each operation with a deadline.
 
 // Only the Linux worker drives the connection; elsewhere it is built for its tests.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::{
-    io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    io,
     time::{Duration, Instant},
 };
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Rejects frame limits that are zero or cannot fit the wire length.
 pub(crate) fn valid_limit(max_bytes: usize) -> bool {
@@ -19,63 +20,10 @@ pub(crate) fn valid_timeout(timeout: Duration) -> bool {
     !timeout.is_zero() && Instant::now().checked_add(timeout).is_some()
 }
 
-/// Returns the unused whole-operation budget, never a zero socket timeout.
-pub(crate) fn remaining(deadline: Instant) -> io::Result<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "worker frame deadline exceeded"))
-}
-
-/// Reads exactly these bytes without allowing partial progress to reset the deadline.
-pub(crate) fn read_all(
-    stream: &mut UnixStream,
-    mut bytes: &mut [u8],
-    deadline: Instant,
-) -> io::Result<()> {
-    while !bytes.is_empty() {
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
-        match stream.read(bytes) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated worker frame",
-                ));
-            }
-            Ok(count) => bytes = &mut bytes[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-
-    remaining(deadline).map(|_| ())
-}
-
-/// Writes all bytes under the original deadline, including backpressure and interruptions.
-fn write_all(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
-    while !bytes.is_empty() {
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
-        match stream.write(bytes) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "worker socket accepted no bytes",
-                ));
-            }
-            Ok(count) => bytes = &bytes[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-
-    remaining(deadline).map(|_| ())
-}
-
-/// Writes a four-byte big-endian length followed by the bounded payload.
-pub(crate) fn write_frame(
-    stream: &mut UnixStream,
+/// Writes a four-byte big-endian length followed by the payload.
+pub(crate) async fn write_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
     payload: &[u8],
-    deadline: Instant,
 ) -> io::Result<()> {
     let length = u32::try_from(payload.len()).map_err(|_| {
         io::Error::new(
@@ -83,17 +31,17 @@ pub(crate) fn write_frame(
             "worker frame exceeds u32 length",
         )
     })?;
-    write_all(stream, &length.to_be_bytes(), deadline)?;
-    write_all(stream, payload, deadline)
+    stream.write_all(&length.to_be_bytes()).await?;
+    stream.write_all(payload).await
 }
 
-/// Validates the untrusted length before allocating or reading its body.
-fn read_body(
-    stream: &mut UnixStream,
-    length: [u8; 4],
+/// Reads one frame, validating the untrusted length before allocating its body.
+pub(crate) async fn read_frame(
+    stream: &mut (impl AsyncRead + Unpin),
     limit: usize,
-    deadline: Instant,
 ) -> io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).await?;
     let length = u32::from_be_bytes(length) as usize;
     if length == 0 || length > limit {
         return Err(io::Error::new(
@@ -101,19 +49,7 @@ fn read_body(
             "worker frame length violates byte limit",
         ));
     }
-
     let mut body = vec![0; length];
-    read_all(stream, &mut body, deadline)?;
+    stream.read_exact(&mut body).await?;
     Ok(body)
-}
-
-/// Reads one complete reply without reading ahead into a subsequent frame.
-pub(crate) fn read_frame(
-    stream: &mut UnixStream,
-    limit: usize,
-    deadline: Instant,
-) -> io::Result<Vec<u8>> {
-    let mut length = [0; 4];
-    read_all(stream, &mut length, deadline)?;
-    read_body(stream, length, limit, deadline)
 }

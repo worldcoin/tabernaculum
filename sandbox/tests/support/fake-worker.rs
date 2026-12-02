@@ -332,6 +332,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("ERROR worker \x1b[31mred\x1b[0m");
                     eprintln!("{}", "x".repeat(20_000));
                 }
+                // Outlasts a caller's short deadline, then answers normally.
+                237 => std::thread::sleep(Duration::from_millis(200)),
                 250 => return Ok(b"reject".to_vec()),
                 252 => unsafe {
                     libc::signal(libc::SIGTERM, libc::SIG_IGN);
