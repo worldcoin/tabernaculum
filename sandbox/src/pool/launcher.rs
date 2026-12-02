@@ -200,6 +200,7 @@ impl Pool<LauncherConnection> {
     /// Captured output of every worker, tagged by worker; `None` without
     /// [`WorkerOutput::Capture`] or once taken. The bytes may hold biometric diagnostics.
     /// Lines that arrive while the channel is full, or after the receiver is dropped, are lost.
+    /// The receiver ends only after the pool, its leases and every worker are gone.
     pub fn take_output(&self) -> Option<tokio::sync::mpsc::Receiver<OutputLine>> {
         self.backend().output.as_ref()?.take_receiver()
     }
