@@ -106,6 +106,7 @@ pub(crate) struct Connection {
     config: ConnectionConfig,
 }
 
+/// Wraps an I/O error as a transport failure.
 fn io_failure(error: io::Error) -> ConnectionError {
     ConnectionError::Transport(Arc::new(error))
 }
@@ -212,6 +213,7 @@ impl Connection {
         }
     }
 
+    /// Restores the socket from a joined exchange task, or closes on its failure.
     fn finish(&mut self, joined: Result<Exchanged, JoinError>) -> Result<Vec<u8>, ConnectionError> {
         match joined {
             Ok(Ok((stream, response))) => {
@@ -224,6 +226,7 @@ impl Connection {
         }
     }
 
+    /// Closes the connection and returns `error` for the caller to report.
     fn closed(&mut self, error: ConnectionError) -> ConnectionError {
         self.close(error.clone());
         error
@@ -317,11 +320,13 @@ mod tests {
         })
     }
 
+    /// A connected pair: the enclave's std end and the worker's tokio end.
     async fn pair() -> (std::os::unix::net::UnixStream, UnixStream) {
         let (enclave, worker) = UnixStream::pair().unwrap();
         (enclave.into_std().unwrap(), worker)
     }
 
+    /// An open connection under `config` whose worker already sent readiness.
     async fn opened_with(config: ConnectionConfig) -> (Connection, UnixStream) {
         let (enclave, mut worker) = pair().await;
         worker.write_all(&frame(b"ready")).await.unwrap();
@@ -330,6 +335,7 @@ mod tests {
         (connection, worker)
     }
 
+    /// An open connection under the default test config.
     async fn opened() -> (Connection, UnixStream) {
         opened_with(config()).await
     }
