@@ -788,7 +788,8 @@ fn a_failed_reap_during_shutdown_is_not_fatal() {
         eventually(|| fake.killing.load(Ordering::SeqCst) == 1).await;
         fake.failing_kills.store(true, Ordering::SeqCst);
         let shutdown = tokio::spawn(pool.shutdown());
-        sleep(Duration::from_millis(20)).await;
+        // Shutdown has begun once its own kill of the idle worker waits too.
+        eventually(|| fake.killing.load(Ordering::SeqCst) == 2).await;
         fake.hold_kills.store(false, Ordering::SeqCst);
         shutdown.await.unwrap();
         assert_eq!(fake.kill_failures.load(Ordering::SeqCst), 2);
