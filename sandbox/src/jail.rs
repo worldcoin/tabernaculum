@@ -69,8 +69,8 @@ pub enum WorkerOutput {
     /// Captures stdout and stderr. For [`crate::DirectWorker`], these are async pipes read
     /// through [`crate::StartingDirectWorker::take_stdout`] and
     /// [`crate::StartingDirectWorker::take_stderr`], and an undrained pipe blocks the worker once
-    /// full. For [`crate::Pool`], the pool drains them into a bounded channel read through
-    /// [`crate::Pool::take_output`], dropping lines instead of blocking.
+    /// full. For [`crate::Pool`] and [`crate::OneShotPool`], the pool drains them into a bounded
+    /// channel read through [`crate::Pool::take_output`], dropping lines instead of blocking.
     Capture,
 }
 

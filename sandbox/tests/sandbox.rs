@@ -351,7 +351,7 @@ async fn pool_case(
                 output_capacity: 1,
                 ..pool_config(1, 5)
             };
-            let pool = Pool::start(launcher, settings, pool_fatal).await?;
+            let pool = OneShotPool::start(launcher, settings, pool_fatal).await?;
             assert_eq!(pool.exchange(request(230)).await?, request(230));
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while pool.dropped_output_lines() == 0 {

@@ -33,6 +33,17 @@ impl OneShotPool<LauncherConnection> {
             .await
             .map(|pool| Self { pool })
     }
+
+    /// Captured worker output, as [`crate::Pool::take_output`].
+    pub fn take_output(&self) -> Option<tokio::sync::mpsc::Receiver<crate::OutputLine>> {
+        self.pool.take_output()
+    }
+
+    /// Captured lines lost, as [`crate::Pool::dropped_output_lines`].
+    #[must_use]
+    pub fn dropped_output_lines(&self) -> u64 {
+        self.pool.dropped_output_lines()
+    }
 }
 
 impl<B: Backend> OneShotPool<B> {
