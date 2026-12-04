@@ -11,7 +11,10 @@ mod connection;
 mod direct;
 #[cfg(target_os = "linux")]
 mod jail;
+mod pool;
 mod seccomp;
+#[cfg(target_os = "linux")]
+mod seqpacket;
 mod transport;
 
 pub use connection::{ConnectionConfig, ConnectionError};
@@ -21,6 +24,12 @@ pub use direct::{
 };
 #[cfg(target_os = "linux")]
 pub use jail::{SandboxConfig, WorkerOutput};
+pub use pool::{
+    DEFAULT_READY_FRAME, MAX_POOL_SIZE, POOL_UID_BASE, PoolConfig, PoolError, PoolStatus,
+    RestartPolicy, WorkerId,
+};
+#[cfg(target_os = "linux")]
+pub use pool::{Launcher, Lease, Pool};
 pub use seccomp::{SeccompPolicy, SeccompPolicyBuilder, SeccompPolicyError};
 /// The worker bundle format and enclave-side bootstrap.
 pub use tabernaculum_bundle as bundle;

@@ -6,8 +6,9 @@ use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, process::Command, 
 
 #[cfg(target_os = "linux")]
 use tabernaculum::{
-    ConnectionConfig, ConnectionError, DIRECT_WORKER_UID, DirectWorker, DirectWorkerError, Limits,
-    SandboxConfig, SeccompPolicy, WorkerOutput,
+    ConnectionConfig, ConnectionError, DIRECT_WORKER_UID, DirectWorker, DirectWorkerError,
+    Launcher, Limits, POOL_UID_BASE, Pool, PoolConfig, PoolError, RestartPolicy, SandboxConfig,
+    SeccompPolicy, WorkerOutput,
 };
 
 #[cfg(target_os = "linux")]
@@ -87,6 +88,229 @@ fn request(id: u8) -> Vec<u8> {
 fn fatal(error: ConnectionError) -> ! {
     eprintln!("fatal_worker:{error}");
     std::process::exit(FATAL_EXIT);
+}
+
+/// Exits with `FATAL_EXIT` so the parent test can see the fatal path ran.
+#[cfg(target_os = "linux")]
+fn pool_fatal(error: PoolError) -> ! {
+    eprintln!("fatal_worker:{error}");
+    std::process::exit(FATAL_EXIT);
+}
+
+/// A pool with fast health checks and short backoff for the Minijail tests.
+#[cfg(target_os = "linux")]
+fn pool_config(size: usize, max_failures: usize) -> PoolConfig {
+    PoolConfig {
+        size,
+        health_interval: Duration::from_millis(20),
+        restart: RestartPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(100),
+            max_failures,
+            window: Duration::from_secs(60),
+        },
+        ..PoolConfig::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Polls the pool for up to three seconds.
+async fn wait_for(pool: &Pool, done: impl Fn(&Pool) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !done(pool) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pool state not reached: {:?}",
+            pool.status()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Pool cases: the launcher is forked before the runtime and spawns every worker after it.
+fn pool_broker(case: &str, binary: &File, root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let broker = unsafe { libc::getpid() };
+    match case {
+        "pool-threaded" => {
+            std::thread::spawn(std::thread::park);
+            assert!(matches!(
+                Launcher::fork(binary, sandbox(root), config()),
+                Err(PoolError::MultiThreaded)
+            ));
+            return Ok(());
+        }
+        "pool-invalid-sandbox" => {
+            // An invalid sandbox is rejected before the launcher is forked.
+            let unlimited = SandboxConfig {
+                limits: Limits {
+                    max_threads: 0,
+                    ..sandbox(root).limits
+                },
+                ..sandbox(root)
+            };
+            assert!(matches!(
+                Launcher::fork(binary, unlimited, config()),
+                Err(PoolError::InvalidConfig("invalid resource limits"))
+            ));
+            assert!(children(broker).is_empty());
+            return Ok(());
+        }
+        "pool-capture" => {
+            assert!(matches!(
+                Launcher::fork(binary, sandbox_for("capture-output", root), config()),
+                Err(PoolError::InvalidConfig(_))
+            ));
+            assert!(children(broker).is_empty());
+            return Ok(());
+        }
+        _ => {}
+    }
+    let launcher = Launcher::fork(binary, sandbox(root), config())?;
+    runtime().block_on(pool_case(case, launcher, broker))
+}
+
+/// Runs the named pool scenario against a real launcher.
+#[cfg(target_os = "linux")]
+async fn pool_case(
+    case: &str,
+    launcher: Launcher,
+    broker: i32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match case {
+        "pool-supervised" => {
+            let pool = Pool::start(launcher, pool_config(3, 5), pool_fatal).await?;
+            let [launcher] = children(broker)[..] else {
+                panic!("the broker must only parent the launcher");
+            };
+            assert_eq!(children(launcher).len(), 3);
+
+            // Each slot has its own UID, so held workers report distinct ones.
+            let mut leases = Vec::new();
+            for _ in 0..3 {
+                leases.push(pool.acquire().await?);
+            }
+            let mut uids = Vec::new();
+            for lease in &mut leases {
+                let uid = lease.exchange(request(233)).await?;
+                uids.push(u32::from_le_bytes(uid[..].try_into()?));
+            }
+            uids.sort_unstable();
+            assert_eq!(
+                uids,
+                (0..3).map(|slot| POOL_UID_BASE + slot).collect::<Vec<_>>()
+            );
+            // With every worker leased, waiting is bounded only by the caller's deadline.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), pool.acquire())
+                    .await
+                    .is_err()
+            );
+            // Per-UID thread budgets: one worker gets all seven extra threads.
+            assert_eq!(leases[0].exchange(request(222)).await?, request(222));
+            drop(leases);
+
+            let started = std::time::Instant::now();
+            let (a, b, c) = tokio::join!(
+                pool.exchange(request(234)),
+                pool.exchange(request(234)),
+                pool.exchange(request(234))
+            );
+            assert_eq!((a?, b?, c?), (request(234), request(234), request(234)));
+            assert!(
+                started.elapsed() < Duration::from_millis(800),
+                "requests ran serially"
+            );
+
+            let victim = pool.workers()[0];
+            pool.kill(victim)?;
+            wait_for(&pool, |pool| {
+                pool.status().is_full() && !pool.workers().contains(&victim)
+            })
+            .await;
+            assert_eq!(pool.status().recent_failures, 0);
+
+            // A retired lease's worker is reaped and never serves another request.
+            let mut lease = pool.acquire().await?;
+            let retired = lease.id();
+            assert_eq!(lease.exchange(request(1)).await?, request(1));
+            lease.retire();
+            wait_for(&pool, |pool| {
+                pool.status().is_full() && !pool.workers().contains(&retired)
+            })
+            .await;
+            assert_eq!(children(launcher).len(), 3);
+            assert_eq!(pool.status().recent_failures, 0);
+
+            // A crash, an idle exit and a seccomp kill each retire only their worker.
+            assert!(matches!(
+                pool.exchange(request(253)).await,
+                Err(PoolError::Worker(_))
+            ));
+            wait_for(&pool, |pool| pool.status().is_full()).await;
+            assert_eq!(pool.exchange(request(235)).await?, request(235));
+            wait_for(&pool, |pool| {
+                pool.status().recent_failures == 2 && pool.status().is_full()
+            })
+            .await;
+            assert!(matches!(
+                pool.exchange(request(202)).await,
+                Err(PoolError::Worker(_))
+            ));
+            wait_for(&pool, |pool| pool.status().is_full()).await;
+            assert_eq!(pool.status().recent_failures, 3);
+
+            // Retired workers were reaped, not left as zombies.
+            assert_eq!(children(launcher).len(), 3);
+            pool.shutdown().await;
+            assert!(children(broker).is_empty());
+        }
+        "pool-cancelled-exchange" => {
+            let pool = Pool::start(launcher, pool_config(1, 5), pool_fatal).await?;
+            let id = pool.workers()[0];
+            let cancelled =
+                tokio::time::timeout(Duration::from_millis(50), pool.exchange(request(237))).await;
+            assert!(cancelled.is_err(), "request 237 must outlast the caller");
+            assert_eq!(pool.status().draining, 1);
+            // The same worker serves the next request once its leftover finished.
+            assert_eq!(pool.exchange(request(1)).await?, request(1));
+            assert_eq!(pool.workers(), [id]);
+            assert_eq!(pool.status().recent_failures, 0);
+        }
+        "pool-shutdown" => {
+            let pool = Pool::start(launcher, pool_config(2, 5), pool_fatal).await?;
+            assert_eq!(children(broker).len(), 1);
+            pool.shutdown().await;
+            assert!(
+                children(broker).is_empty(),
+                "shutdown returned before the launcher was reaped"
+            );
+        }
+        "pool-launcher-death" => {
+            let _pool = Pool::start(launcher, pool_config(1, 5), pool_fatal).await?;
+            let [launcher] = children(broker)[..] else {
+                panic!("the broker must only parent the launcher");
+            };
+            // Stop the launcher so it cannot respawn, end its workers, then the launcher.
+            unsafe { libc::kill(launcher, libc::SIGSTOP) };
+            for worker in children(launcher) {
+                unsafe { libc::kill(worker, libc::SIGKILL) };
+            }
+            unsafe { libc::kill(launcher, libc::SIGKILL) };
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            panic!("a dead launcher must be fatal");
+        }
+        "pool-crash-loop" => {
+            let pool = Pool::start(launcher, pool_config(1, 2), pool_fatal).await?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let _ = pool.exchange(request(253)).await;
+            }
+            panic!("a crash loop must be fatal");
+        }
+        _ => panic!("unknown pool case: {case}"),
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -215,6 +439,9 @@ fn broker(case: &str, mut root: &Path) -> Result<(), Box<dyn std::error::Error>>
     let _unrelated_fd = unsafe { File::from_raw_fd(unrelated_fd) };
     if case.starts_with("capture-") {
         return capture_broker(case, &binary, root);
+    }
+    if case.starts_with("pool-") {
+        return pool_broker(case, &binary, root);
     }
 
     if case == "nitro-root" {
@@ -650,6 +877,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("cancelled-exchange", None),
         ("hung-leftover-idle", Some("worker request timed out")),
         ("hung-leftover-check", Some("worker request timed out")),
+        ("pool-threaded", None),
+        ("pool-supervised", None),
+        ("pool-invalid-sandbox", None),
+        ("pool-capture", None),
+        ("pool-cancelled-exchange", None),
+        ("pool-shutdown", None),
+        ("pool-launcher-death", Some("worker launcher failed: ")),
+        (
+            "pool-crash-loop",
+            Some("3 pooled worker failures within the restart window"),
+        ),
         ("model-error", Some("worker socket I/O failed")),
         ("bad-executable", Some("worker socket I/O failed")),
     ] {

@@ -147,6 +147,19 @@ impl Connection {
         }
     }
 
+    /// True while a dropped exchange still owns the socket.
+    pub(crate) fn in_flight(&self) -> bool {
+        matches!(self.state, State::InFlight(_))
+    }
+
+    /// The open socket's descriptor, for idle liveness probes; `None` while in flight or closed.
+    pub(crate) fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        match &self.state {
+            State::Open(stream) => Some(std::os::fd::AsRawFd::as_raw_fd(stream)),
+            State::InFlight(_) | State::Closed(_) => None,
+        }
+    }
+
     /// Sends one request and reads one response under a fresh `request_timeout`.
     /// An empty or oversized request is rejected before touching the socket and leaves the
     /// connection usable; any I/O or timeout error permanently closes it. Dropping the future
