@@ -15,6 +15,7 @@ use crate::{ConnectionError, transport::valid_timeout};
 mod core;
 #[cfg(target_os = "linux")]
 mod launcher;
+mod one_shot;
 mod output;
 
 #[cfg(target_os = "linux")]
@@ -27,6 +28,9 @@ pub type Pool = self::core::Pool<launcher::LauncherConnection>;
 /// Exclusive use of one pooled worker; dropping it returns the worker to the pool.
 #[cfg(target_os = "linux")]
 pub type Lease = self::core::Lease<launcher::LauncherConnection>;
+/// A pool whose workers each serve exactly one request.
+#[cfg(target_os = "linux")]
+pub type OneShotPool = one_shot::OneShotPool<launcher::LauncherConnection>;
 
 /// Largest pool; each slot runs under its own UID.
 pub const MAX_POOL_SIZE: usize = 64;

@@ -20,6 +20,7 @@ use tokio::{
 
 use super::{
     core::{Backend, Endpoint, Pool, lock},
+    one_shot::OneShotPool,
     *,
 };
 use crate::{ConnectionConfig, connection::Connection};
@@ -566,6 +567,75 @@ async fn shutdown_stops_launches_and_drains() {
     );
     assert!(fake.shut_down.load(Ordering::SeqCst));
     assert_eq!(fake.spawned.load(Ordering::SeqCst), 2);
+}
+
+/// A one-shot pool with one slot on `fake`.
+async fn one_shot(fake: &Arc<FakeBackend>) -> OneShotPool<Arc<FakeBackend>> {
+    OneShotPool::from_pool(start(fake, config(1)).await)
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_shot_exchanges_never_reuse_a_worker() {
+    let fake = Arc::new(FakeBackend::default());
+    let pool = one_shot(&fake).await;
+    for _ in 0..3 {
+        assert_eq!(pool.exchange(b"x".to_vec()).await.unwrap(), b"x");
+        eventually(|| pool.status().is_full()).await;
+    }
+    assert_eq!(fake.spawned.load(Ordering::SeqCst), 4);
+    assert_eq!(fake.reaped.load(Ordering::SeqCst), 3);
+    assert_eq!(pool.status().recent_failures, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_shot_failures_rejections_and_panics_retire_the_worker() {
+    let fake = Arc::new(FakeBackend::default());
+    let pool = Arc::new(one_shot(&fake).await);
+    assert!(matches!(
+        pool.exchange(CRASH.to_vec()).await,
+        Err(PoolError::Worker(_))
+    ));
+    eventually(|| pool.status().is_full()).await;
+    assert!(matches!(
+        pool.exchange_checked(b"x".to_vec(), |_| false).await,
+        Err(PoolError::Worker(ConnectionError::Protocol))
+    ));
+    eventually(|| pool.status().is_full()).await;
+    assert_eq!(pool.status().recent_failures, 2);
+
+    let panicking = Arc::clone(&pool);
+    let panicked = tokio::spawn(async move {
+        panicking
+            .exchange_checked(b"x".to_vec(), |_| panic!("check panicked"))
+            .await
+    });
+    assert!(panicked.await.is_err());
+    eventually(|| pool.status().is_full()).await;
+    assert_eq!(fake.reaped.load(Ordering::SeqCst), 3);
+
+    // A request rejected before sending never reached the worker, so it stays.
+    let spawned = fake.spawned.load(Ordering::SeqCst);
+    assert!(matches!(
+        pool.exchange(Vec::new()).await,
+        Err(PoolError::Request(_))
+    ));
+    assert_eq!(fake.spawned.load(Ordering::SeqCst), spawned);
+    assert_eq!(fake.reaped.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_one_shot_exchange_retires() {
+    let fake = Arc::new(FakeBackend::default());
+    let pool = one_shot(&fake).await;
+    assert!(
+        timeout(Duration::from_millis(10), pool.exchange(SLOW.to_vec()))
+            .await
+            .is_err()
+    );
+    // The worker never returns to `Idle`: it is killed and replaced.
+    eventually(|| fake.reaped.load(Ordering::SeqCst) == 1 && pool.status().is_full()).await;
+    assert_eq!(fake.spawned.load(Ordering::SeqCst), 2);
+    assert_eq!(pool.status().recent_failures, 0);
 }
 
 #[tokio::test(start_paused = true)]
