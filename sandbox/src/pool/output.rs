@@ -53,7 +53,8 @@ pub(crate) struct Drain {
 }
 
 impl Drain {
-    /// A drain whose channel holds `capacity` lines; `capacity` must be positive.
+    /// A drain whose channel holds `capacity` lines; `capacity` must be positive and at most
+    /// [`tokio::sync::Semaphore::MAX_PERMITS`].
     pub(crate) fn new(capacity: usize) -> Self {
         let (sender, receiver) = mpsc::channel(capacity);
         Self {
@@ -260,6 +261,13 @@ mod tests {
             line(OutputStream::Stderr, b"last words")
         );
         assert_eq!(drain.dropped(), 0);
+        drop(drain);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("channel to close in time")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -316,5 +324,26 @@ mod tests {
         let mut receiver = drain.take_receiver().unwrap();
         assert!(receiver.try_recv().is_ok());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_receiver_still_drains_without_blocking() {
+        let drain = Drain::new(1);
+        drop(drain.take_receiver().unwrap());
+        let mut stdout = drained(&drain, OutputStream::Stdout);
+        for _ in 0..10_000 {
+            stdout.write_all(&[b'x'; 99]).await.unwrap();
+            stdout.write_all(b"\n").await.unwrap();
+        }
+        drop(stdout);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while drain.dropped() < 10_000 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dropped {}",
+                drain.dropped()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }

@@ -673,6 +673,10 @@ async fn start_fails_cleanly_on_invalid_configuration_or_launch() {
             ..config(1)
         },
         PoolConfig {
+            output_capacity: usize::MAX,
+            ..config(1)
+        },
+        PoolConfig {
             restart: RestartPolicy {
                 max_failures: 0,
                 ..RestartPolicy::default()

@@ -157,8 +157,10 @@ impl PoolConfig {
             "restart backoff must be positive, at most its ceiling, and representable"
         } else if restart.max_failures == 0 || !valid_timeout(restart.window) {
             "crash-loop limit and window must be positive"
-        } else if self.output_capacity == 0 {
-            "output capacity must be positive"
+        } else if self.output_capacity == 0
+            || self.output_capacity > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            "output capacity must be positive and fit the channel"
         } else {
             return Ok(());
         };

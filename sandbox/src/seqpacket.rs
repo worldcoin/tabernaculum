@@ -241,23 +241,27 @@ mod tests {
     #[test]
     fn round_trips_messages_and_descriptors() {
         let (left, right) = SeqPacket::pair().unwrap();
-        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let (mut writers, readers): (Vec<_>, Vec<_>) = (0..MAX_PASSED_FDS)
+            .map(|_| UnixStream::pair().unwrap())
+            .unzip();
+        let to_send: Vec<_> = readers.iter().map(AsFd::as_fd).collect();
 
-        let (_, spare) = UnixStream::pair().unwrap();
-        left.send(b"hello", &[reader.as_fd(), spare.as_fd(), spare.as_fd()])
-            .unwrap();
-        drop((reader, spare));
+        left.send(b"hello", &to_send).unwrap();
+        drop(readers);
 
         let mut buf = [0; 16];
         let (len, passed) = right.recv(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"hello");
         assert_eq!(passed.len(), MAX_PASSED_FDS);
 
-        let mut received = UnixStream::from(passed.into_iter().next().unwrap());
-        writer.write_all(b"ping").unwrap();
-        let mut data = [0; 4];
-        received.read_exact(&mut data).unwrap();
-        assert_eq!(&data, b"ping");
+        for (index, (writer, fd)) in writers.iter_mut().zip(passed).enumerate() {
+            let tag = [b'a' + index as u8; 4];
+            writer.write_all(&tag).unwrap();
+            let mut received = UnixStream::from(fd);
+            let mut data = [0; 4];
+            received.read_exact(&mut data).unwrap();
+            assert_eq!(data, tag);
+        }
     }
 
     #[test]

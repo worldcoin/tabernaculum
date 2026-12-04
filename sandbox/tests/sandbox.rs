@@ -177,6 +177,7 @@ async fn pool_case(
     match case {
         "pool-supervised" => {
             let pool = Pool::start(launcher, pool_config(3, 5), pool_fatal).await?;
+            assert!(pool.take_output().is_none());
             let [launcher] = children(broker)[..] else {
                 panic!("the broker must only parent the launcher");
             };
@@ -297,6 +298,11 @@ async fn pool_case(
             }
             assert_eq!(pool.dropped_output_lines(), 0);
             pool.shutdown().await;
+            // All senders drop once the pool and every worker are gone.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while output.recv().await.is_some() {}
+            })
+            .await?;
         }
         "pool-capture-overflow" => {
             // Nobody reads: startup output overflows the channel instead of blocking workers.
