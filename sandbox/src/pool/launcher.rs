@@ -3,8 +3,9 @@
 //! The launcher is forked while the enclave is single-threaded and stays single-threaded, so
 //! Minijail can fork from it at any time. It owns every pool worker as their parent: only it
 //! signals and reaps them, so a worker PID is never reused while the pool can still name it.
-//! Requests and replies travel over a `SOCK_SEQPACKET` pair; each spawned worker's IPC socket
-//! is passed back with `SCM_RIGHTS`.
+//! Requests and replies travel over a `SOCK_SEQPACKET` pair; each spawned worker's IPC socket,
+//! and its stdout and stderr read ends when output is captured, are passed back with
+//! `SCM_RIGHTS`.
 
 use std::{
     collections::HashSet,
@@ -25,12 +26,13 @@ use std::{
 use super::{
     MAX_POOL_SIZE, POOL_UID_BASE, PoolConfig, PoolError, WorkerId,
     core::{Backend, Endpoint, Pool},
+    output::{Drain, OutputLine},
 };
 use crate::{
     ConnectionConfig, ConnectionError, SandboxConfig, WorkerOutput,
     connection::Connection,
     jail::{JailError, Launched, launch},
-    seqpacket::{AsyncSeqPacket, SeqPacket},
+    seqpacket::{AsyncSeqPacket, MAX_PASSED_FDS, SeqPacket},
 };
 
 /// Bounds every launcher round trip; forking and reaping a jailed worker is fast.
@@ -88,12 +90,14 @@ pub struct Launcher {
     control: Option<SeqPacket>,
     pid: libc::pid_t,
     connection: ConnectionConfig,
+    capture: bool,
 }
 
 impl Launcher {
     /// Forks the launcher. Call from a single-threaded bootstrap before any runtime or keys
     /// exist, like [`crate::DirectWorker::start`]; the launcher keeps a copy of this memory.
-    /// `sandbox_config.root` must stay unchanged for the pool's lifetime.
+    /// `sandbox_config.root` must stay unchanged for the pool's lifetime. With
+    /// [`WorkerOutput::Capture`], read output through [`crate::Pool::take_output`].
     ///
     /// # Errors
     /// Returns an error for invalid configuration or a multi-threaded caller.
@@ -102,11 +106,6 @@ impl Launcher {
         sandbox_config: SandboxConfig<'_>,
         connection_config: ConnectionConfig,
     ) -> Result<Self, PoolError> {
-        if sandbox_config.output == WorkerOutput::Capture {
-            return Err(PoolError::InvalidConfig(
-                "pool workers cannot capture output",
-            ));
-        }
         connection_config
             .validate()
             .map_err(|_| PoolError::InvalidConfig("invalid worker connection configuration"))?;
@@ -140,6 +139,7 @@ impl Launcher {
             control: Some(parent),
             pid,
             connection: connection_config,
+            capture: sandbox_config.output == WorkerOutput::Capture,
         })
     }
 }
@@ -189,9 +189,26 @@ impl Pool<LauncherConnection> {
             control: Arc::new(tokio::sync::Mutex::new(Some(control))),
             pid: launcher.pid,
             connection: launcher.connection.clone(),
+            output: launcher
+                .capture
+                .then(|| Drain::new(pool_config.output_capacity)),
             reaped: AtomicBool::new(false),
         };
         Self::new(connection, pool_config, on_fatal).await
+    }
+
+    /// Captured output of every worker, tagged by worker; `None` without
+    /// [`WorkerOutput::Capture`] or once taken. The bytes may hold biometric diagnostics.
+    /// Lines that arrive while the channel is full, or after the receiver is dropped, are lost.
+    /// The receiver ends only after the pool, its leases and every worker are gone.
+    pub fn take_output(&self) -> Option<tokio::sync::mpsc::Receiver<OutputLine>> {
+        self.backend().output.as_ref()?.take_receiver()
+    }
+
+    /// Captured lines lost to a full or dropped receiver, for metrics.
+    #[must_use]
+    pub fn dropped_output_lines(&self) -> u64 {
+        self.backend().output.as_ref().map_or(0, Drain::dropped)
     }
 }
 
@@ -202,13 +219,15 @@ pub struct LauncherConnection {
     control: Arc<tokio::sync::Mutex<Option<AsyncSeqPacket>>>,
     pid: libc::pid_t,
     connection: ConnectionConfig,
+    /// Present with captured output.
+    output: Option<Drain>,
     /// Set once `shutdown` reaped the launcher.
     reaped: AtomicBool,
 }
 
 impl LauncherConnection {
-    /// Sends one request to the launcher and returns the worker PID and any passed socket.
-    async fn request(&self, request: Request) -> Result<(libc::pid_t, Option<OwnedFd>), PoolError> {
+    /// Sends one request to the launcher and returns the worker PID and any passed descriptors.
+    async fn request(&self, request: Request) -> Result<(libc::pid_t, Vec<OwnedFd>), PoolError> {
         let control = Arc::clone(&self.control);
         // Its own task, so a cancelled launch or retire never cuts a round trip in half.
         let round_trip = tokio::spawn(async move {
@@ -247,8 +266,8 @@ impl LauncherConnection {
 fn decode_reply(
     request: &Request,
     reply: &[u8],
-    passed: Option<OwnedFd>,
-) -> Result<(libc::pid_t, Option<OwnedFd>), PoolError> {
+    passed: Vec<OwnedFd>,
+) -> Result<(libc::pid_t, Vec<OwnedFd>), PoolError> {
     let pid =
         libc::pid_t::from_le_bytes(reply[1..REPLY_HEADER_BYTES].try_into().expect("four bytes"));
     if reply[0] == STATUS_OK {
@@ -268,14 +287,31 @@ impl Backend for LauncherConnection {
     async fn spawn(&self, id: WorkerId) -> Result<(PooledWorker, Vec<u8>), PoolError> {
         let slot =
             u32::try_from(id.slot).map_err(|_| PoolError::InvalidConfig("slot out of range"))?;
-        let (pid, socket) = self.request(Request::Spawn { slot }).await?;
-        let Some(socket) = socket else {
-            self.request(Request::Kill { pid }).await?;
-            return Err(PoolError::Launcher(
-                "spawn reply without a worker socket".into(),
-            ));
+        let (pid, passed) = self.request(Request::Spawn { slot }).await?;
+        let expected = if self.output.is_some() {
+            MAX_PASSED_FDS
+        } else {
+            1
         };
-        match Connection::open(UnixStream::from(socket), self.connection.clone()).await {
+        if passed.len() != expected {
+            self.request(Request::Kill { pid }).await?;
+            return Err(PoolError::Launcher(format!(
+                "spawn reply passed {} descriptors, expected {expected}",
+                passed.len()
+            )));
+        }
+        let mut passed = passed.into_iter();
+        let socket = UnixStream::from(passed.next().expect("length checked"));
+        if let (Some(output), Some(stdout), Some(stderr)) =
+            (&self.output, passed.next(), passed.next())
+            && let Err(error) = output.add(id, stdout, stderr)
+        {
+            self.request(Request::Kill { pid }).await?;
+            return Err(PoolError::Launch(format!(
+                "cannot drain worker output: {error}"
+            )));
+        }
+        match Connection::open(socket, self.connection.clone()).await {
             Ok((connection, ready)) => Ok((PooledWorker { pid, connection }, ready)),
             Err(error) => {
                 self.request(Request::Kill { pid }).await?;
@@ -475,23 +511,30 @@ fn serve(
         };
         let sent = match Request::decode(&request[..length]) {
             Some(Request::Spawn { slot }) => {
-                // Pool::start rejects captured output, so no pipe ends are dropped here.
                 match launch(binary, sandbox, POOL_UID_BASE + slot) {
-                    Ok(Launched { pid, rpc, .. }) => {
+                    Ok(Launched {
+                        pid,
+                        rpc,
+                        stdout,
+                        stderr,
+                    }) => {
                         live.insert(pid);
-                        control.send(&reply(STATUS_OK, pid, ""), Some(rpc.as_fd()))
+                        let mut pass = vec![rpc.as_fd()];
+                        pass.extend(stdout.iter().chain(&stderr).map(AsFd::as_fd));
+                        // The launcher's copies close here; the enclave now holds the only ones.
+                        control.send(&reply(STATUS_OK, pid, ""), &pass)
                     }
-                    Err(error) => control.send(&reply(STATUS_ERR, 0, &error.to_string()), None),
+                    Err(error) => control.send(&reply(STATUS_ERR, 0, &error.to_string()), &[]),
                 }
             }
             Some(Request::Kill { pid }) if live.remove(&pid) => {
                 kill_and_reap(pid);
-                control.send(&reply(STATUS_OK, pid, ""), None)
+                control.send(&reply(STATUS_OK, pid, ""), &[])
             }
             Some(Request::Kill { pid }) => {
-                control.send(&reply(STATUS_ERR, pid, "unknown worker"), None)
+                control.send(&reply(STATUS_ERR, pid, "unknown worker"), &[])
             }
-            None => control.send(&reply(STATUS_ERR, 0, "malformed launcher request"), None),
+            None => control.send(&reply(STATUS_ERR, 0, "malformed launcher request"), &[]),
         };
         if sent.is_err() {
             break;

@@ -7,8 +7,8 @@ use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, process::Command, 
 #[cfg(target_os = "linux")]
 use tabernaculum::{
     ConnectionConfig, ConnectionError, DIRECT_WORKER_UID, DirectWorker, DirectWorkerError,
-    Launcher, Limits, POOL_UID_BASE, Pool, PoolConfig, PoolError, RestartPolicy, SandboxConfig,
-    SeccompPolicy, WorkerOutput,
+    Launcher, Limits, OutputStream, POOL_UID_BASE, Pool, PoolConfig, PoolError, RestartPolicy,
+    SandboxConfig, SeccompPolicy, WorkerOutput,
 };
 
 #[cfg(target_os = "linux")]
@@ -156,17 +156,14 @@ fn pool_broker(case: &str, binary: &File, root: &Path) -> Result<(), Box<dyn std
             assert!(children(broker).is_empty());
             return Ok(());
         }
-        "pool-capture" => {
-            assert!(matches!(
-                Launcher::fork(binary, sandbox_for("capture-output", root), config()),
-                Err(PoolError::InvalidConfig(_))
-            ));
-            assert!(children(broker).is_empty());
-            return Ok(());
-        }
         _ => {}
     }
-    let launcher = Launcher::fork(binary, sandbox(root), config())?;
+    let sandbox = if case.starts_with("pool-capture") {
+        sandbox_for("capture-output", root)
+    } else {
+        sandbox(root)
+    };
+    let launcher = Launcher::fork(binary, sandbox, config())?;
     runtime().block_on(pool_case(case, launcher, broker))
 }
 
@@ -180,6 +177,7 @@ async fn pool_case(
     match case {
         "pool-supervised" => {
             let pool = Pool::start(launcher, pool_config(3, 5), pool_fatal).await?;
+            assert!(pool.take_output().is_none());
             let [launcher] = children(broker)[..] else {
                 panic!("the broker must only parent the launcher");
             };
@@ -264,6 +262,64 @@ async fn pool_case(
             assert_eq!(children(launcher).len(), 3);
             pool.shutdown().await;
             assert!(children(broker).is_empty());
+        }
+        "pool-capture" => {
+            let settings = PoolConfig {
+                output_capacity: 4096,
+                ..pool_config(2, 5)
+            };
+            let pool = Pool::start(launcher, settings, pool_fatal).await?;
+            let mut output = pool.take_output().expect("captured output");
+            assert!(pool.take_output().is_none());
+            let mut lease = pool.acquire().await?;
+            let id = lease.id();
+            assert_eq!(lease.exchange(request(230)).await?, request(230));
+            drop(lease);
+
+            // Rebuild this worker's streams; continued chunks join without a newline.
+            let expected = expected_output();
+            let mut streams = (Vec::new(), Vec::new());
+            while streams != expected {
+                let line = tokio::time::timeout(Duration::from_secs(3), output.recv())
+                    .await?
+                    .expect("an open output channel");
+                assert!(line.worker.slot < 2, "untagged line: {:?}", line.worker);
+                if line.worker != id {
+                    continue;
+                }
+                let stream = match line.stream {
+                    OutputStream::Stdout => &mut streams.0,
+                    OutputStream::Stderr => &mut streams.1,
+                };
+                stream.extend_from_slice(&line.line);
+                if !line.continued {
+                    stream.push(b'\n');
+                }
+            }
+            assert_eq!(pool.dropped_output_lines(), 0);
+            pool.shutdown().await;
+            // All senders drop once the pool and every worker are gone.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while output.recv().await.is_some() {}
+            })
+            .await?;
+        }
+        "pool-capture-overflow" => {
+            // Nobody reads: startup output overflows the channel instead of blocking workers.
+            let settings = PoolConfig {
+                output_capacity: 1,
+                ..pool_config(1, 5)
+            };
+            let pool = Pool::start(launcher, settings, pool_fatal).await?;
+            assert_eq!(pool.exchange(request(230)).await?, request(230));
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while pool.dropped_output_lines() == 0 {
+                assert!(std::time::Instant::now() < deadline, "no line was dropped");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let output = pool.take_output().expect("captured output");
+            assert!(output.len() <= 1);
+            pool.shutdown().await;
         }
         "pool-cancelled-exchange" => {
             let pool = Pool::start(launcher, pool_config(1, 5), pool_fatal).await?;
@@ -881,6 +937,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("pool-supervised", None),
         ("pool-invalid-sandbox", None),
         ("pool-capture", None),
+        ("pool-capture-overflow", None),
         ("pool-cancelled-exchange", None),
         ("pool-shutdown", None),
         ("pool-launcher-death", Some("worker launcher failed: ")),

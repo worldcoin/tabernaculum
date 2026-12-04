@@ -15,9 +15,11 @@ use crate::{ConnectionError, transport::valid_timeout};
 mod core;
 #[cfg(target_os = "linux")]
 mod launcher;
+mod output;
 
 #[cfg(target_os = "linux")]
 pub use launcher::Launcher;
+pub use output::{MAX_OUTPUT_LINE_BYTES, OutputLine, OutputStream};
 
 /// Sandboxed workers spawned on demand after the enclave has started other threads.
 #[cfg(target_os = "linux")]
@@ -123,6 +125,8 @@ pub struct PoolConfig {
     /// Accepts a worker's readiness frame; a rejected worker counts as a failed launch. The
     /// default accepts only [`DEFAULT_READY_FRAME`].
     pub ready: fn(&[u8]) -> bool,
+    /// Lines buffered for the captured-output receiver before new ones are dropped.
+    pub output_capacity: usize,
 }
 
 impl Default for PoolConfig {
@@ -133,6 +137,7 @@ impl Default for PoolConfig {
             health_interval: Duration::from_secs(1),
             restart: RestartPolicy::default(),
             ready: |ready| ready == DEFAULT_READY_FRAME,
+            output_capacity: 1024,
         }
     }
 }
@@ -152,6 +157,10 @@ impl PoolConfig {
             "restart backoff must be positive, at most its ceiling, and representable"
         } else if restart.max_failures == 0 || !valid_timeout(restart.window) {
             "crash-loop limit and window must be positive"
+        } else if self.output_capacity == 0
+            || self.output_capacity > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            "output capacity must be positive and fit the channel"
         } else {
             return Ok(());
         };

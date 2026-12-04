@@ -70,8 +70,24 @@ let response = lease.exchange(request).await?;
 lease.retire();
 ```
 
-The health check also ends the enclave through the fatal handler once the launcher exits. Pool
-workers support `WorkerOutput::Discard` and `Inherit`; `Launcher::fork` rejects `Capture`.
+The health check also ends the enclave through the fatal handler once the launcher exits.
+
+With `WorkerOutput::Capture`, the pool drains every worker's stdout and stderr itself and
+delivers lines tagged with the worker's ID. Like `DirectWorker` capture, this belongs only in
+builds whose output never reaches production logs:
+
+```rust
+let mut output = pool.take_output().expect("captured output");
+tokio::spawn(async move {
+    while let Some(line) = output.recv().await {
+        eprintln!("{} {:?}: {}", line.worker, line.stream, String::from_utf8_lossy(&line.line));
+    }
+});
+```
+
+The channel holds `output_capacity` lines. A full or dropped receiver loses lines instead of
+blocking workers; `dropped_output_lines()` counts them. Lines longer than
+`MAX_OUTPUT_LINE_BYTES` arrive in chunks of that size, marked `continued` until the last.
 
 ## Programmatic provisioning
 

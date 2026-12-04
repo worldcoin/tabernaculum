@@ -66,9 +66,11 @@ pub enum WorkerOutput {
     Discard,
     /// The enclave's own stdout and stderr; worker bytes reach them unchanged.
     Inherit,
-    /// Async pipes read through [`crate::StartingDirectWorker::take_stdout`] and
-    /// [`crate::StartingDirectWorker::take_stderr`] inside the runtime. An undrained pipe blocks
-    /// the worker once full.
+    /// Captures stdout and stderr. For [`crate::DirectWorker`], these are async pipes read
+    /// through [`crate::StartingDirectWorker::take_stdout`] and
+    /// [`crate::StartingDirectWorker::take_stderr`], and an undrained pipe blocks the worker once
+    /// full. For [`crate::Pool`], the pool drains them into a bounded channel read through
+    /// [`crate::Pool::take_output`], dropping lines instead of blocking.
     Capture,
 }
 

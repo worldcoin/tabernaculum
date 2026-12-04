@@ -271,6 +271,7 @@ fn config(size: usize) -> PoolConfig {
             window: Duration::from_secs(60),
         },
         ready: |ready| ready == DEFAULT_READY_FRAME,
+        output_capacity: 16,
     }
 }
 
@@ -665,6 +666,14 @@ async fn start_fails_cleanly_on_invalid_configuration_or_launch() {
         config(MAX_POOL_SIZE + 1),
         PoolConfig {
             health_interval: Duration::ZERO,
+            ..config(1)
+        },
+        PoolConfig {
+            output_capacity: 0,
+            ..config(1)
+        },
+        PoolConfig {
+            output_capacity: usize::MAX,
             ..config(1)
         },
         PoolConfig {
