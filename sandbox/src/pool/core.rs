@@ -131,6 +131,9 @@ impl<W> State<W> {
 
 enum Retirement {
     Failed(ConnectionError),
+    /// A one-shot worker failed after it took its request; the request, not the worker, may be
+    /// the cause, so this is not counted toward the crash-loop limit.
+    Delivered(ConnectionError),
     Killed,
 }
 
@@ -245,14 +248,20 @@ impl<B: Backend> Core<B> {
             id,
             worker: Some(worker),
             one_shot: false,
+            delivered: false,
         })
     }
 
     /// Returns a lease's worker: to `Idle`, to a drain task, or to retirement. A one-shot
     /// lease always retires, also after a cancelled exchange.
-    fn release(self: &Arc<Self>, id: WorkerId, worker: B::Worker, one_shot: bool) {
+    fn release(self: &Arc<Self>, id: WorkerId, worker: B::Worker, one_shot: bool, delivered: bool) {
         if let Some(error) = worker.failure().cloned() {
-            return self.retire(id, worker, Retirement::Failed(error));
+            let reason = if delivered {
+                Retirement::Delivered(error)
+            } else {
+                Retirement::Failed(error)
+            };
+            return self.retire(id, worker, reason);
         }
         if one_shot {
             return self.retire(id, worker, Retirement::Killed);
@@ -323,8 +332,14 @@ impl<B: Backend> Core<B> {
 
     /// Marks the slot `Retiring` and reaps the worker on a task, then schedules a replacement.
     fn retire(self: &Arc<Self>, id: WorkerId, worker: B::Worker, reason: Retirement) {
-        if let Retirement::Failed(error) = &reason {
-            tracing::error!(dependency = "worker", worker = %id, %error, "pooled worker failed; retiring");
+        match &reason {
+            Retirement::Failed(error) => {
+                tracing::error!(dependency = "worker", worker = %id, %error, "pooled worker failed; retiring");
+            }
+            Retirement::Delivered(error) => {
+                tracing::warn!(dependency = "worker", worker = %id, %error, "one-shot worker failed after its request; retiring");
+            }
+            Retirement::Killed => {}
         }
         lock(&self.state).slots[id.slot].state = SlotState::Retiring;
         let core = Arc::clone(self);
@@ -808,6 +823,9 @@ pub struct Lease<B: Backend> {
     worker: Option<B::Worker>,
     /// Set by `OneShotPool`: release always retires, even after a cancelled exchange.
     one_shot: bool,
+    /// Set once a one-shot lease handed its request to the worker: a later failure may be the
+    /// request's doing, so it does not count toward the crash-loop limit.
+    delivered: bool,
 }
 
 impl<B: Backend> Lease<B> {
@@ -831,11 +849,15 @@ impl<B: Backend> Lease<B> {
             .worker
             .as_mut()
             .expect("leases hold a worker until dropped");
+        // Set before sending, so a failure while the exchange is cancelled still counts as
+        // delivered.
+        self.delivered = self.one_shot;
         let result = worker.exchange(request).await;
         result.map_err(|error| {
             if worker.failure().is_some() {
                 PoolError::Worker(error)
             } else {
+                self.delivered = false;
                 PoolError::Request(error)
             }
         })
@@ -846,6 +868,7 @@ impl<B: Backend> Lease<B> {
     pub fn retire(mut self) {
         if let Some(worker) = self.worker.take() {
             let reason = match worker.failure().cloned() {
+                Some(error) if self.delivered => Retirement::Delivered(error),
                 Some(error) => Retirement::Failed(error),
                 None => Retirement::Killed,
             };
@@ -858,8 +881,9 @@ impl<B: Backend> Lease<B> {
         self.one_shot = false;
     }
 
-    /// Retires the worker after it broke protocol; this counts toward the crash-loop limit.
-    /// To drop a valid response the application merely rejects, use [`Lease::retire`].
+    /// Retires the worker after it broke protocol; this counts toward the crash-loop limit,
+    /// unless a one-shot lease already delivered its request. To drop a valid response the
+    /// application merely rejects, use [`Lease::retire`].
     pub fn fail(mut self) {
         tracing::error!(dependency = "worker", worker = %self.id, "pooled worker response rejected");
         if let Some(worker) = self.worker.as_mut() {
@@ -872,7 +896,8 @@ impl<B: Backend> Drop for Lease<B> {
     /// Returns the worker to the pool, draining or retiring it as its state requires.
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            self.core.release(self.id, worker, self.one_shot);
+            self.core
+                .release(self.id, worker, self.one_shot, self.delivered);
         }
     }
 }
