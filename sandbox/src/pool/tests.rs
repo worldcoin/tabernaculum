@@ -601,7 +601,8 @@ async fn one_shot_failures_rejections_and_panics_retire_the_worker() {
         Err(PoolError::Worker(ConnectionError::Protocol))
     ));
     eventually(|| pool.status().is_full()).await;
-    assert_eq!(pool.status().recent_failures, 2);
+    // Both failed after taking their request, which may have caused them.
+    assert_eq!(pool.status().recent_failures, 0);
 
     let panicking = Arc::clone(&pool);
     let panicked = tokio::spawn(async move {
@@ -910,6 +911,71 @@ fn a_crash_loop_is_fatal() {
             sleep(Duration::from_millis(50)).await;
         }
         eventually(|| CRASH_LOOP.load(Ordering::SeqCst) == 3).await;
+        std::mem::forget(pool);
+    });
+}
+
+static DELIVERED_FATAL: AtomicBool = AtomicBool::new(false);
+
+fn delivered_fatal(_: PoolError) -> ! {
+    DELIVERED_FATAL.store(true, Ordering::SeqCst);
+    park_forever()
+}
+
+#[test]
+fn one_shot_failures_after_delivery_never_trigger_the_crash_loop() {
+    run_leaked(async {
+        let fake = Arc::new(FakeBackend::default());
+        let mut config = config(1);
+        config.restart.max_failures = 2;
+        let pool = OneShotPool::from_pool(
+            Pool::new(Arc::clone(&fake), config, delivered_fatal)
+                .await
+                .unwrap(),
+        );
+        for _ in 0..5 {
+            assert!(matches!(
+                pool.exchange(CRASH.to_vec()).await,
+                Err(PoolError::Worker(_))
+            ));
+            eventually(|| pool.status().is_full()).await;
+            assert!(matches!(
+                pool.exchange_checked(b"x".to_vec(), |_| false).await,
+                Err(PoolError::Worker(ConnectionError::Protocol))
+            ));
+            eventually(|| pool.status().is_full()).await;
+        }
+        assert_eq!(pool.status().recent_failures, 0);
+        assert!(!DELIVERED_FATAL.load(Ordering::SeqCst));
+        std::mem::forget(pool);
+    });
+}
+
+static ONE_SHOT_LAUNCH_FATAL: AtomicUsize = AtomicUsize::new(0);
+
+fn one_shot_launch_fatal(error: PoolError) -> ! {
+    let PoolError::CrashLoop { failures } = error else {
+        panic!("unexpected fatal pool error: {error}");
+    };
+    ONE_SHOT_LAUNCH_FATAL.store(failures, Ordering::SeqCst);
+    park_forever()
+}
+
+#[test]
+fn one_shot_launch_failures_still_trigger_the_crash_loop() {
+    run_leaked(async {
+        let fake = Arc::new(FakeBackend::default());
+        let mut config = config(1);
+        config.restart.max_failures = 2;
+        let pool = OneShotPool::from_pool(
+            Pool::new(Arc::clone(&fake), config, one_shot_launch_fatal)
+                .await
+                .unwrap(),
+        );
+        fake.failing_spawns.store(usize::MAX, Ordering::SeqCst);
+        // A healthy exchange retires its worker; every replacement then fails to launch.
+        assert_eq!(pool.exchange(b"x".to_vec()).await.unwrap(), b"x");
+        eventually(|| ONE_SHOT_LAUNCH_FATAL.load(Ordering::SeqCst) == 3).await;
         std::mem::forget(pool);
     });
 }
