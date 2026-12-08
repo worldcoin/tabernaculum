@@ -406,7 +406,8 @@ async fn failed_workers_are_retired_and_replaced() {
     ));
     drop(lease);
     eventually(|| pool.status().is_full() && !pool.workers().contains(&id)).await;
-    assert_eq!(pool.status().recent_failures, 1);
+    // The request may have caused the crash, so it is not counted.
+    assert_eq!(pool.status().recent_failures, 0);
     assert_eq!(fake.reaped.load(Ordering::SeqCst), 1);
 }
 
@@ -419,7 +420,7 @@ async fn rejected_responses_retire_the_worker() {
     assert_eq!(lease.exchange(b"x".to_vec()).await.unwrap(), b"x");
     lease.fail();
     eventually(|| pool.status().is_full() && pool.workers() != [id]).await;
-    assert_eq!(pool.status().recent_failures, 1);
+    assert_eq!(pool.status().recent_failures, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -477,7 +478,7 @@ async fn a_cancelled_exchange_drains_before_reuse() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_drain_retires_and_counts() {
+async fn a_failed_drain_retires_without_counting() {
     let fake = Arc::new(FakeBackend::default());
     let pool = start(&fake, config(1)).await;
     let id = pool.workers()[0];
@@ -487,7 +488,7 @@ async fn a_failed_drain_retires_and_counts() {
             .is_err()
     );
     eventually(|| pool.status().is_full() && !pool.workers().contains(&id)).await;
-    assert_eq!(pool.status().recent_failures, 1);
+    assert_eq!(pool.status().recent_failures, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -601,7 +602,6 @@ async fn one_shot_failures_rejections_and_panics_retire_the_worker() {
         Err(PoolError::Worker(ConnectionError::Protocol))
     ));
     eventually(|| pool.status().is_full()).await;
-    // Both failed after taking their request, which may have caused them.
     assert_eq!(pool.status().recent_failures, 0);
 
     let panicking = Arc::clone(&pool);
@@ -687,8 +687,8 @@ async fn replacement_launch_failures_back_off_and_retry() {
     fake.failing_spawns.store(2, Ordering::SeqCst);
     pool.acquire().await.unwrap().fail();
     eventually(|| pool.status().is_full()).await;
-    // One worker failure plus two failed launches.
-    assert_eq!(pool.status().recent_failures, 3);
+    // Only the two failed launches count, not the rejected response.
+    assert_eq!(pool.status().recent_failures, 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -698,9 +698,10 @@ async fn healthy_retirements_skip_the_failure_backoff() {
     config.restart.initial_backoff = Duration::from_secs(10);
     config.restart.max_backoff = Duration::from_secs(10);
     let pool = start(&fake, config).await;
-    let failed = pool.acquire().await.unwrap();
     let healthy = pool.acquire().await.unwrap();
-    failed.fail();
+    // The other worker exits while idle, which counts and backs off.
+    lock(&fake.alive)[1].store(false, Ordering::SeqCst);
+    eventually(|| pool.status().starting == 1).await;
     healthy.retire();
     eventually(|| fake.spawned.load(Ordering::SeqCst) == 3).await;
     let started = Instant::now();
@@ -895,44 +896,48 @@ fn a_crash_loop_is_fatal() {
         let fake = Arc::new(FakeBackend::default());
         let mut config = config(1);
         config.restart.max_failures = 2;
-        let pool = Arc::new(
-            Pool::new(Arc::clone(&fake), config, crash_loop_fatal)
-                .await
-                .unwrap(),
-        );
-        for _ in 0..3 {
-            let pool = Arc::clone(&pool);
-            // Each crash retires the worker; the third pushes the window over the limit.
-            tokio::spawn(async move {
-                if let Ok(mut lease) = pool.acquire().await {
-                    let _ = lease.exchange(CRASH.to_vec()).await;
-                }
-            });
-            sleep(Duration::from_millis(50)).await;
+        let pool = Pool::new(Arc::clone(&fake), config, crash_loop_fatal)
+            .await
+            .unwrap();
+        // Each worker exits while idle; the third exit pushes the window over the limit.
+        for launched in 1..=3 {
+            eventually(|| lock(&fake.alive).len() == launched).await;
+            lock(&fake.alive)[launched - 1].store(false, Ordering::SeqCst);
         }
         eventually(|| CRASH_LOOP.load(Ordering::SeqCst) == 3).await;
         std::mem::forget(pool);
     });
 }
 
-static DELIVERED_FATAL: AtomicBool = AtomicBool::new(false);
+static REQUEST_FATAL: AtomicBool = AtomicBool::new(false);
 
-fn delivered_fatal(_: PoolError) -> ! {
-    DELIVERED_FATAL.store(true, Ordering::SeqCst);
+fn request_fatal(_: PoolError) -> ! {
+    REQUEST_FATAL.store(true, Ordering::SeqCst);
     park_forever()
 }
 
 #[test]
-fn one_shot_failures_after_delivery_never_trigger_the_crash_loop() {
+fn request_failures_never_trigger_the_crash_loop() {
     run_leaked(async {
         let fake = Arc::new(FakeBackend::default());
         let mut config = config(1);
         config.restart.max_failures = 2;
-        let pool = OneShotPool::from_pool(
-            Pool::new(Arc::clone(&fake), config, delivered_fatal)
-                .await
-                .unwrap(),
-        );
+        let pool = Pool::new(Arc::clone(&fake), config, request_fatal)
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            let mut lease = pool.acquire().await.unwrap();
+            assert!(matches!(
+                lease.exchange(CRASH.to_vec()).await,
+                Err(PoolError::Worker(_))
+            ));
+            drop(lease);
+            eventually(|| pool.status().is_full()).await;
+            pool.acquire().await.unwrap().fail();
+            eventually(|| pool.status().is_full()).await;
+        }
+        assert_eq!(pool.status().recent_failures, 0);
+        let pool = OneShotPool::from_pool(pool);
         for _ in 0..5 {
             assert!(matches!(
                 pool.exchange(CRASH.to_vec()).await,
@@ -946,7 +951,7 @@ fn one_shot_failures_after_delivery_never_trigger_the_crash_loop() {
             eventually(|| pool.status().is_full()).await;
         }
         assert_eq!(pool.status().recent_failures, 0);
-        assert!(!DELIVERED_FATAL.load(Ordering::SeqCst));
+        assert!(!REQUEST_FATAL.load(Ordering::SeqCst));
         std::mem::forget(pool);
     });
 }

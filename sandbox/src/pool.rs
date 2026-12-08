@@ -2,8 +2,10 @@
 //!
 //! Minijail can only fork from a single-threaded process, so a launcher process is forked at
 //! bootstrap and spawns, kills and reaps every pool worker on request. The enclave may start
-//! threads afterwards. A worker failure retires only that worker; the pool replaces it, and
-//! repeated failures within the restart window are fatal.
+//! threads afterwards. A worker failure retires only that worker and the pool replaces it.
+//! Only failures without a request count toward the crash-loop limit: launches, readiness
+//! frames and idle exits. A request that crashes its worker, hostile or not, never stops the
+//! pool.
 
 // Only the Linux pool drives the core; elsewhere it is built for its tests.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]

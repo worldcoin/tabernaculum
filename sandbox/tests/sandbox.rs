@@ -254,7 +254,8 @@ async fn pool_case(
             assert_eq!(children(launcher).len(), 3);
             assert_eq!(pool.status().recent_failures, 0);
 
-            // A crash, an idle exit and a seccomp kill each retire only their worker.
+            // A crash, an idle exit and a seccomp kill each retire only their worker; only the
+            // idle exit had no request to blame, so only it counts.
             assert!(matches!(
                 pool.exchange(request(253)).await,
                 Err(PoolError::Worker(_))
@@ -262,7 +263,7 @@ async fn pool_case(
             wait_for(&pool, |pool| pool.status().is_full()).await;
             assert_eq!(pool.exchange(request(235)).await?, request(235));
             wait_for(&pool, |pool| {
-                pool.status().recent_failures == 2 && pool.status().is_full()
+                pool.status().recent_failures == 1 && pool.status().is_full()
             })
             .await;
             assert!(matches!(
@@ -270,7 +271,7 @@ async fn pool_case(
                 Err(PoolError::Worker(_))
             ));
             wait_for(&pool, |pool| pool.status().is_full()).await;
-            assert_eq!(pool.status().recent_failures, 3);
+            assert_eq!(pool.status().recent_failures, 1);
 
             // Retired workers were reaped, not left as zombies.
             assert_eq!(children(launcher).len(), 3);
@@ -292,7 +293,7 @@ async fn pool_case(
                 Err(PoolError::Worker(ConnectionError::Protocol))
             ));
             wait_for_one_shot(&pool).await;
-            assert_eq!(pool.status().recent_failures, 1);
+            assert_eq!(pool.status().recent_failures, 0);
             // A cancelled request still retires its worker.
             let cancelled =
                 tokio::time::timeout(Duration::from_millis(50), pool.exchange(request(237))).await;
@@ -400,8 +401,11 @@ async fn pool_case(
         "pool-crash-loop" => {
             let pool = Pool::start(launcher, pool_config(1, 2), pool_fatal).await?;
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            // Each worker exits after its response; the health check counts the idle exit. The
+            // pause keeps the next request off a worker that already exited.
             while std::time::Instant::now() < deadline {
-                let _ = pool.exchange(request(253)).await;
+                let _ = pool.exchange(request(235)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
             panic!("a crash loop must be fatal");
         }

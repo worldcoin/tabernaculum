@@ -14,10 +14,6 @@ use crate::ConnectionError;
 /// A pool whose workers each serve exactly one request, then are killed and replaced, so no
 /// request reaches a process that held another request's data. Callers use the
 /// [`crate::OneShotPool`] alias.
-///
-/// A worker that fails after taking its request, including a response `accept` rejects, is
-/// replaced without counting toward the crash-loop limit: a hostile request must not be able to
-/// stop the pool. Launch, readiness and idle failures still count.
 pub struct OneShotPool<B: Backend> {
     pool: Pool<B>,
 }
