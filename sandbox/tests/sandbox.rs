@@ -99,15 +99,13 @@ fn pool_fatal(error: PoolError) -> ! {
 
 /// A pool with fast health checks and short backoff for the Minijail tests.
 #[cfg(target_os = "linux")]
-fn pool_config(size: usize, max_failures: usize) -> PoolConfig {
+fn pool_config(size: usize) -> PoolConfig {
     PoolConfig {
         size,
         health_interval: Duration::from_millis(20),
         restart: RestartPolicy {
             initial_backoff: Duration::from_millis(10),
             max_backoff: Duration::from_millis(100),
-            max_failures,
-            window: Duration::from_secs(60),
         },
         ..PoolConfig::default()
     }
@@ -190,7 +188,7 @@ async fn pool_case(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match case {
         "pool-supervised" => {
-            let pool = Pool::start(launcher, pool_config(3, 5), pool_fatal).await?;
+            let pool = Pool::start(launcher, pool_config(3), pool_fatal).await?;
             assert!(pool.take_output().is_none());
             let [launcher] = children(broker)[..] else {
                 panic!("the broker must only parent the launcher");
@@ -240,7 +238,7 @@ async fn pool_case(
                 pool.status().is_full() && !pool.workers().contains(&victim)
             })
             .await;
-            assert_eq!(pool.status().recent_failures, 0);
+            assert_eq!(pool.status().consecutive_failures, 0);
 
             // A retired lease's worker is reaped and never serves another request.
             let mut lease = pool.acquire().await?;
@@ -252,7 +250,7 @@ async fn pool_case(
             })
             .await;
             assert_eq!(children(launcher).len(), 3);
-            assert_eq!(pool.status().recent_failures, 0);
+            assert_eq!(pool.status().consecutive_failures, 0);
 
             // A crash, an idle exit and a seccomp kill each retire only their worker; only the
             // idle exit had no request to blame, so only it counts.
@@ -263,7 +261,7 @@ async fn pool_case(
             wait_for(&pool, |pool| pool.status().is_full()).await;
             assert_eq!(pool.exchange(request(235)).await?, request(235));
             wait_for(&pool, |pool| {
-                pool.status().recent_failures == 1 && pool.status().is_full()
+                pool.status().consecutive_failures == 1 && pool.status().is_full()
             })
             .await;
             assert!(matches!(
@@ -271,7 +269,7 @@ async fn pool_case(
                 Err(PoolError::Worker(_))
             ));
             wait_for(&pool, |pool| pool.status().is_full()).await;
-            assert_eq!(pool.status().recent_failures, 1);
+            assert_eq!(pool.status().consecutive_failures, 1);
 
             // Retired workers were reaped, not left as zombies.
             assert_eq!(children(launcher).len(), 3);
@@ -279,7 +277,7 @@ async fn pool_case(
             assert!(children(broker).is_empty());
         }
         "pool-one-shot" => {
-            let pool = OneShotPool::start(launcher, pool_config(1, 5), pool_fatal).await?;
+            let pool = OneShotPool::start(launcher, pool_config(1), pool_fatal).await?;
             let [launcher] = children(broker)[..] else {
                 panic!("the broker must only parent the launcher");
             };
@@ -293,7 +291,7 @@ async fn pool_case(
                 Err(PoolError::Worker(ConnectionError::Protocol))
             ));
             wait_for_one_shot(&pool).await;
-            assert_eq!(pool.status().recent_failures, 0);
+            assert_eq!(pool.status().consecutive_failures, 0);
             // A cancelled request still retires its worker.
             let cancelled =
                 tokio::time::timeout(Duration::from_millis(50), pool.exchange(request(237))).await;
@@ -308,7 +306,7 @@ async fn pool_case(
         "pool-capture" => {
             let settings = PoolConfig {
                 output_capacity: 4096,
-                ..pool_config(2, 5)
+                ..pool_config(2)
             };
             let pool = Pool::start(launcher, settings, pool_fatal).await?;
             let mut output = pool.take_output().expect("captured output");
@@ -350,7 +348,7 @@ async fn pool_case(
             // Nobody reads: startup output overflows the channel instead of blocking workers.
             let settings = PoolConfig {
                 output_capacity: 1,
-                ..pool_config(1, 5)
+                ..pool_config(1)
             };
             let pool = OneShotPool::start(launcher, settings, pool_fatal).await?;
             assert_eq!(pool.exchange(request(230)).await?, request(230));
@@ -364,7 +362,7 @@ async fn pool_case(
             pool.shutdown().await;
         }
         "pool-cancelled-exchange" => {
-            let pool = Pool::start(launcher, pool_config(1, 5), pool_fatal).await?;
+            let pool = Pool::start(launcher, pool_config(1), pool_fatal).await?;
             let id = pool.workers()[0];
             let cancelled =
                 tokio::time::timeout(Duration::from_millis(50), pool.exchange(request(237))).await;
@@ -373,10 +371,10 @@ async fn pool_case(
             // The same worker serves the next request once its leftover finished.
             assert_eq!(pool.exchange(request(1)).await?, request(1));
             assert_eq!(pool.workers(), [id]);
-            assert_eq!(pool.status().recent_failures, 0);
+            assert_eq!(pool.status().consecutive_failures, 0);
         }
         "pool-shutdown" => {
-            let pool = Pool::start(launcher, pool_config(2, 5), pool_fatal).await?;
+            let pool = Pool::start(launcher, pool_config(2), pool_fatal).await?;
             assert_eq!(children(broker).len(), 1);
             pool.shutdown().await;
             assert!(
@@ -385,7 +383,7 @@ async fn pool_case(
             );
         }
         "pool-launcher-death" => {
-            let _pool = Pool::start(launcher, pool_config(1, 5), pool_fatal).await?;
+            let _pool = Pool::start(launcher, pool_config(1), pool_fatal).await?;
             let [launcher] = children(broker)[..] else {
                 panic!("the broker must only parent the launcher");
             };
@@ -398,16 +396,17 @@ async fn pool_case(
             tokio::time::sleep(Duration::from_secs(5)).await;
             panic!("a dead launcher must be fatal");
         }
-        "pool-crash-loop" => {
-            let pool = Pool::start(launcher, pool_config(1, 2), pool_fatal).await?;
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            // Each worker exits after its response; the health check counts the idle exit. The
-            // pause keeps the next request off a worker that already exited.
-            while std::time::Instant::now() < deadline {
-                let _ = pool.exchange(request(235)).await;
+        "pool-idle-exits" => {
+            let pool = Pool::start(launcher, pool_config(1), pool_fatal).await?;
+            // Each worker exits after its response; the health check retires it as an idle
+            // exit. The pause keeps the next request off a worker that already exited.
+            for _ in 0..10 {
+                assert_eq!(pool.exchange(request(235)).await?, request(235));
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                wait_for(&pool, |pool| pool.status().is_full()).await;
             }
-            panic!("a crash loop must be fatal");
+            // Repeated idle exits only back off; the fatal handler never runs.
+            pool.shutdown().await;
         }
         _ => panic!("unknown pool case: {case}"),
     }
@@ -987,10 +986,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("pool-cancelled-exchange", None),
         ("pool-shutdown", None),
         ("pool-launcher-death", Some("worker launcher failed: ")),
-        (
-            "pool-crash-loop",
-            Some("3 pooled worker failures within the restart window"),
-        ),
+        ("pool-idle-exits", None),
         ("model-error", Some("worker socket I/O failed")),
         ("bad-executable", Some("worker socket I/O failed")),
     ] {
