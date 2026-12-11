@@ -66,9 +66,8 @@ impl<B: Backend> OneShotPool<B> {
         self.exchange_checked(request, |_| true).await
     }
 
-    /// Like [`OneShotPool::exchange`]; a response `accept` rejects counts toward the crash-loop
-    /// limit, so reject only protocol violations. The worker is killed either way, also when
-    /// `accept` panics.
+    /// Like [`OneShotPool::exchange`]; reject only protocol violations. The worker is killed
+    /// either way, also when `accept` panics.
     ///
     /// # Errors
     /// As [`OneShotPool::exchange`], plus [`PoolError::Worker`] for a rejected response.

@@ -2,8 +2,9 @@
 //!
 //! Minijail can only fork from a single-threaded process, so a launcher process is forked at
 //! bootstrap and spawns, kills and reaps every pool worker on request. The enclave may start
-//! threads afterwards. A worker failure retires only that worker; the pool replaces it, and
-//! repeated failures within the restart window are fatal.
+//! threads afterwards. A worker failure retires only that worker and the pool replaces it,
+//! backing off after failures without a request: launches, readiness frames and idle exits.
+//! Worker failures never stop the pool; only a failed launcher is fatal.
 
 // Only the Linux pool drives the core; elsewhere it is built for its tests.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -67,51 +68,38 @@ pub enum PoolError {
     /// The launcher process failed, so workers can no longer be started or reaped.
     #[error("worker launcher failed: {0}")]
     Launcher(String),
-    /// Too many failures inside the restart window.
-    #[error("{failures} pooled worker failures within the restart window")]
-    CrashLoop {
-        /// Failures counted in the window.
-        failures: usize,
-    },
 }
 
-/// Replacement pacing and the crash-loop limit.
+/// Replacement pacing after failures.
 #[derive(Clone, Copy, Debug)]
 pub struct RestartPolicy {
     /// Delay before a replacement after one recent failure.
     pub initial_backoff: Duration,
     /// Ceiling for the exponential delay.
     pub max_backoff: Duration,
-    /// More failures than this within `window` call the pool's fatal handler.
-    pub max_failures: usize,
-    /// Sliding window over which failures are counted.
-    pub window: Duration,
 }
 
 impl Default for RestartPolicy {
-    /// Backs off from 100 ms up to 10 s and allows five failures a minute.
+    /// Backs off from 100 ms up to 10 s.
     fn default() -> Self {
         Self {
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(10),
-            max_failures: 5,
-            window: Duration::from_secs(60),
         }
     }
 }
 
 impl RestartPolicy {
-    /// Exponential in recent failures, jittered within its upper half; zero without failures.
-    fn delay(&self, recent_failures: usize) -> Duration {
-        let Some(exponent) = recent_failures.checked_sub(1) else {
+    /// Exponential in consecutive failures, jittered within its upper half; zero without any.
+    fn delay(&self, failures: usize) -> Duration {
+        let Some(exponent) = failures.checked_sub(1) else {
             return Duration::ZERO;
         };
         let ceiling = self
             .initial_backoff
             .saturating_mul(1_u32 << exponent.min(16))
             .min(self.max_backoff);
-        let jitter =
-            u32::try_from(RandomState::new().hash_one(recent_failures) % 1000).unwrap_or(0);
+        let jitter = u32::try_from(RandomState::new().hash_one(failures) % 1000).unwrap_or(0);
         // Divides first, so no ceiling can overflow the multiplication.
         ceiling / 2 + (ceiling / 2000).saturating_mul(jitter)
     }
@@ -124,7 +112,7 @@ pub struct PoolConfig {
     pub size: usize,
     /// How often idle workers are checked for exits.
     pub health_interval: Duration,
-    /// Replacement pacing and crash-loop limit.
+    /// Replacement pacing after failures.
     pub restart: RestartPolicy,
     /// Accepts a worker's readiness frame; a rejected worker counts as a failed launch. The
     /// default accepts only [`DEFAULT_READY_FRAME`].
@@ -159,8 +147,6 @@ impl PoolConfig {
             || !valid_timeout(restart.max_backoff)
         {
             "restart backoff must be positive, at most its ceiling, and representable"
-        } else if restart.max_failures == 0 || !valid_timeout(restart.window) {
-            "crash-loop limit and window must be positive"
         } else if self.output_capacity == 0
             || self.output_capacity > tokio::sync::Semaphore::MAX_PERMITS
         {
@@ -201,8 +187,8 @@ pub struct PoolStatus {
     pub draining: usize,
     /// Slots being reaped, waiting for a replacement, or launching one.
     pub starting: usize,
-    /// Failures inside the restart window.
-    pub recent_failures: usize,
+    /// Failures since a worker last served a request; climbs while the pool cannot refill.
+    pub consecutive_failures: usize,
 }
 
 impl PoolStatus {

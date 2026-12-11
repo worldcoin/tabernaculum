@@ -157,7 +157,7 @@ impl Drop for Launcher {
 impl Pool<LauncherConnection> {
     /// Fills every slot through `launcher` and starts the supervisor. Must run inside a tokio
     /// runtime with I/O and time enabled. `on_fatal` must exit the enclave immediately; it runs
-    /// on a crash loop or when the launcher fails.
+    /// when the launcher fails or cannot reap a worker.
     ///
     /// # Errors
     /// Returns an error for invalid configuration or a worker that fails to start.

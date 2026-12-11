@@ -7,7 +7,6 @@
 use std::{
     collections::VecDeque,
     future::Future,
-    io,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -100,7 +99,8 @@ struct State<W> {
     slots: Vec<Slot<W>>,
     /// Slots waiting for a replacement, oldest first.
     pending: VecDeque<Pending>,
-    failures: VecDeque<Instant>,
+    /// Failures since a worker last served a request.
+    consecutive_failures: usize,
     /// Earliest launch after a failure; only moves forward.
     backoff_until: Instant,
     next_generation: u64,
@@ -130,7 +130,10 @@ impl<W> State<W> {
 }
 
 enum Retirement {
-    Failed(ConnectionError),
+    /// Exited while idle, with no request to blame; counts toward the backoff.
+    IdleExit,
+    /// Failed while serving a request, which may be the cause; not counted.
+    Request(ConnectionError),
     Killed,
 }
 
@@ -252,7 +255,7 @@ impl<B: Backend> Core<B> {
     /// lease always retires, also after a cancelled exchange.
     fn release(self: &Arc<Self>, id: WorkerId, worker: B::Worker, one_shot: bool) {
         if let Some(error) = worker.failure().cloned() {
-            return self.retire(id, worker, Retirement::Failed(error));
+            return self.retire(id, worker, Retirement::Request(error));
         }
         if one_shot {
             return self.retire(id, worker, Retirement::Killed);
@@ -315,7 +318,7 @@ impl<B: Backend> Core<B> {
             }
             Some(Err(error)) => {
                 tracing::warn!(dependency = "worker", worker = %id, %error, "drained pooled exchange failed");
-                self.retire(id, worker, Retirement::Failed(error));
+                self.retire(id, worker, Retirement::Request(error));
             }
             None => self.retire(id, worker, Retirement::Killed),
         }
@@ -323,8 +326,14 @@ impl<B: Backend> Core<B> {
 
     /// Marks the slot `Retiring` and reaps the worker on a task, then schedules a replacement.
     fn retire(self: &Arc<Self>, id: WorkerId, worker: B::Worker, reason: Retirement) {
-        if let Retirement::Failed(error) = &reason {
-            tracing::error!(dependency = "worker", worker = %id, %error, "pooled worker failed; retiring");
+        match &reason {
+            Retirement::IdleExit => {
+                tracing::error!(dependency = "worker", worker = %id, "pooled worker exited while idle; retiring");
+            }
+            Retirement::Request(error) => {
+                tracing::warn!(dependency = "worker", worker = %id, %error, "pooled worker failed during a request; retiring");
+            }
+            Retirement::Killed => {}
         }
         lock(&self.state).slots[id.slot].state = SlotState::Retiring;
         let core = Arc::clone(self);
@@ -334,56 +343,35 @@ impl<B: Backend> Core<B> {
     /// Reaps the worker, counts a failure, and queues the slot for a replacement.
     async fn finish_retire(self: Arc<Self>, id: WorkerId, worker: B::Worker, reason: Retirement) {
         self.reap(worker).await;
-        let failures = {
+        {
             let mut state = lock(&self.state);
             // A worker taken out at shutdown is not a failure to count or a slot to refill.
             if state.shutdown {
                 return;
             }
-            let failures =
-                matches!(reason, Retirement::Failed(_)).then(|| self.record_failure(&mut state));
             // A healthy retirement is replaced at once, even while failures back off.
-            let at = if failures.is_some() {
+            let at = if matches!(reason, Retirement::IdleExit) {
+                self.record_failure(&mut state);
                 state.backoff_until
             } else {
                 Instant::now()
             };
             state.slots[id.slot].state = SlotState::Starting;
             state.pending.push_back(Pending { slot: id.slot, at });
-            failures
-        };
-        self.wake.notify_one();
-        if let Some(failures) =
-            failures.filter(|&failures| failures > self.config.restart.max_failures)
-        {
-            self.crash_loop(failures);
         }
+        self.wake.notify_one();
     }
 
-    /// Counts a failure, delays the next replacement, and returns the failures in the window.
+    /// Counts a failure, delays the next replacement, and returns the consecutive failures.
     fn record_failure(&self, state: &mut State<B::Worker>) -> usize {
         let now = Instant::now();
-        let window = self.config.restart.window;
-        state.failures.push_back(now);
-        while state
-            .failures
-            .front()
-            .is_some_and(|&at| now.duration_since(at) > window)
-        {
-            state.failures.pop_front();
-        }
-        let failures = state.failures.len();
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let failures = state.consecutive_failures;
         // Jitter may draw a shorter delay than an earlier failure did.
         state.backoff_until = state
             .backoff_until
             .max(now + self.config.restart.delay(failures));
         failures
-    }
-
-    /// Ends the enclave once failures exceed the crash-loop limit.
-    fn crash_loop(&self, failures: usize) -> ! {
-        tracing::error!(dependency = "worker", failures, "pooled worker crash loop");
-        (self.on_fatal)(PoolError::CrashLoop { failures });
     }
 
     /// Kills an idle or draining worker now, or a busy one when its lease ends.
@@ -440,13 +428,12 @@ impl<B: Backend> Core<B> {
             .collect()
     }
 
-    /// Counts slots by state, plus failures inside the restart window.
+    /// Counts slots by state, plus failures since a worker last served a request.
     fn status(&self) -> PoolStatus {
         let state = lock(&self.state);
         let count = |pred: fn(&SlotState<B::Worker>) -> bool| {
             state.slots.iter().filter(|slot| pred(&slot.state)).count()
         };
-        let window = self.config.restart.window;
         PoolStatus {
             size: self.config.size,
             idle: count(|state| matches!(state, SlotState::Idle { .. })),
@@ -454,11 +441,7 @@ impl<B: Backend> Core<B> {
             draining: count(|state| matches!(state, SlotState::Draining { .. })),
             // A slot being reaped is already on its way to a replacement.
             starting: count(|state| matches!(state, SlotState::Starting | SlotState::Retiring)),
-            recent_failures: state
-                .failures
-                .iter()
-                .filter(|at| at.elapsed() <= window)
-                .count(),
+            consecutive_failures: state.consecutive_failures,
         }
     }
 
@@ -499,12 +482,7 @@ impl<B: Backend> Core<B> {
             }
         }
         for (id, worker) in dead {
-            let error = io::Error::new(io::ErrorKind::BrokenPipe, "worker exited while idle");
-            self.retire(
-                id,
-                worker,
-                Retirement::Failed(ConnectionError::Transport(Arc::new(error))),
-            );
+            self.retire(id, worker, Retirement::IdleExit);
         }
     }
 
@@ -586,10 +564,7 @@ impl<B: Backend> Core<B> {
         state.pending.push_front(Pending { slot, at });
         drop(state);
         self.wake.notify_one();
-        tracing::error!(dependency = "worker", slot, recent_failures = failures, %error, "pooled worker replacement failed");
-        if failures > self.config.restart.max_failures {
-            self.crash_loop(failures);
-        }
+        tracing::error!(dependency = "worker", slot, consecutive_failures = failures, %error, "pooled worker replacement failed");
     }
 
     /// Stops handing out workers and launching new ones; idempotent.
@@ -655,7 +630,7 @@ impl<B: Backend> Pool<B> {
                     })
                     .collect(),
                 pending: VecDeque::new(),
-                failures: VecDeque::new(),
+                consecutive_failures: 0,
                 backoff_until: Instant::now(),
                 next_generation: 0,
                 shutdown: false,
@@ -729,8 +704,7 @@ impl<B: Backend> Pool<B> {
     }
 
     /// Kills a worker now, or when its lease ends if it is leased. The pool replaces it;
-    /// kills do not count towards the crash-loop limit, but a failure the worker hits before
-    /// the kill takes effect still does.
+    /// kills do not count towards the backoff.
     ///
     /// # Errors
     /// Returns [`PoolError::UnknownWorker`] if the ID is not running.
@@ -832,6 +806,10 @@ impl<B: Backend> Lease<B> {
             .as_mut()
             .expect("leases hold a worker until dropped");
         let result = worker.exchange(request).await;
+        if result.is_ok() {
+            // A served request proves the workers healthy again, so backoff restarts small.
+            lock(&self.core.state).consecutive_failures = 0;
+        }
         result.map_err(|error| {
             if worker.failure().is_some() {
                 PoolError::Worker(error)
@@ -845,10 +823,10 @@ impl<B: Backend> Lease<B> {
     /// held this one's data. The pool replaces it; this is not a failure.
     pub fn retire(mut self) {
         if let Some(worker) = self.worker.take() {
-            let reason = match worker.failure().cloned() {
-                Some(error) => Retirement::Failed(error),
-                None => Retirement::Killed,
-            };
+            let reason = worker
+                .failure()
+                .cloned()
+                .map_or(Retirement::Killed, Retirement::Request);
             self.core.retire(self.id, worker, reason);
         }
     }
@@ -858,8 +836,8 @@ impl<B: Backend> Lease<B> {
         self.one_shot = false;
     }
 
-    /// Retires the worker after it broke protocol; this counts toward the crash-loop limit.
-    /// To drop a valid response the application merely rejects, use [`Lease::retire`].
+    /// Retires the worker after it broke protocol and logs it as a failure. To drop a valid
+    /// response the application merely rejects, use [`Lease::retire`].
     pub fn fail(mut self) {
         tracing::error!(dependency = "worker", worker = %self.id, "pooled worker response rejected");
         if let Some(worker) = self.worker.as_mut() {

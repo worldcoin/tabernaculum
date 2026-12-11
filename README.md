@@ -51,9 +51,10 @@ Workers announce readiness with `DEFAULT_READY_FRAME` (`b"ready"`); set `ready` 
 that carries application data instead.
 
 A worker failure retires only that worker and returns `PoolError::Worker`. The pool replaces
-retired and killed workers, with jittered backoff after failures. More than
-`restart.max_failures` failures within `restart.window` call the fatal handler, so a request that
-crashes workers cannot be retried indefinitely. `status().is_full()` suits readiness. Size enclave
+retired and killed workers. Launch failures, rejected readiness frames and idle exits delay the
+next replacement with jittered exponential backoff, capped at `restart.max_backoff`; a served
+request resets it. Worker failures are never fatal: `status().is_full()` suits readiness, and
+`status().consecutive_failures` shows a pool that cannot refill. Size enclave
 memory for `size × address_space_bytes`.
 
 `acquire` waits for an idle worker in arrival order and has no timeout of its own: bound it with
@@ -79,7 +80,7 @@ let pool = OneShotPool::start(launcher, config, pool_failed).await?;
 let response = pool.exchange_checked(request, |response| decodes(response)).await?;
 ```
 
-A rejected response counts as a worker failure.
+A rejected response retires the worker and returns `PoolError::Worker`.
 
 The health check also ends the enclave through the fatal handler once the launcher exits.
 
