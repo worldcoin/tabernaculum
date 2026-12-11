@@ -582,12 +582,39 @@ fn close_inherited(keep: &[RawFd]) -> io::Result<()> {
     let mut low = 3;
     for fd in keep.into_iter().chain([u32::MAX]) {
         if fd > low {
-            // SAFETY: Closing descriptors owned only by this forked copy.
-            if unsafe { libc::syscall(libc::SYS_close_range, low, fd - 1, 0) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            close_range(low, fd - 1)?;
         }
         low = low.max(fd.saturating_add(1));
+    }
+    Ok(())
+}
+
+/// Closes every descriptor in `low..=high`.
+fn close_range(low: u32, high: u32) -> io::Result<()> {
+    // SAFETY: Closing descriptors owned only by this forked copy.
+    if unsafe { libc::syscall(libc::SYS_close_range, low, high, 0) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ENOSYS) {
+        return Err(error);
+    }
+    // Linux before 5.9 has no close_range; the Nitro Enclaves kernel is 4.14.
+    close_listed(low, high)
+}
+
+/// Closes the open descriptors in `low..=high` that `/proc/self/fd` lists.
+fn close_listed(low: u32, high: u32) -> io::Result<()> {
+    // Collect first: the listing's own descriptor is closed before any other.
+    let open: Vec<RawFd> = std::fs::read_dir("/proc/self/fd")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    for fd in open {
+        if u32::try_from(fd).is_ok_and(|fd| (low..=high).contains(&fd)) {
+            // SAFETY: Closing descriptors owned only by this forked copy. The listing's own
+            // descriptor is already closed, so EBADF is expected for it.
+            unsafe { libc::close(fd) };
+        }
     }
     Ok(())
 }
@@ -603,4 +630,36 @@ fn launcher_error(error: io::Error) -> PoolError {
         error.to_string()
     };
     PoolError::Launcher(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::close_listed;
+
+    /// Duplicates stdin onto the first free descriptor at or above `minimum`.
+    fn duplicate_at(minimum: i32) -> i32 {
+        // SAFETY: Duplicating an open descriptor has no other effect.
+        let fd = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, minimum) };
+        assert!(fd >= minimum);
+        fd
+    }
+
+    fn is_open(fd: i32) -> bool {
+        // SAFETY: Reading descriptor flags has no effect.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+    }
+
+    #[test]
+    fn the_fallback_for_kernels_without_close_range_closes_only_the_range() {
+        // Far above any descriptor another test thread holds.
+        let inside = [duplicate_at(900), duplicate_at(901)];
+        let outside = duplicate_at(950);
+
+        close_listed(900, 949).unwrap();
+
+        assert!(inside.iter().all(|&fd| !is_open(fd)));
+        assert!(is_open(outside));
+        // SAFETY: This test owns the descriptor.
+        unsafe { libc::close(outside) };
+    }
 }
